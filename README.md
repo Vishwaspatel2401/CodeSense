@@ -1,5 +1,64 @@
 # CodeSense
 
+## POC Quickstart (Webhook Hello World)
+
+This repository now includes a minimal FastAPI webhook service for the first POC milestone.
+
+### 1. Install dependencies
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 2. Configure environment
+
+```bash
+cp .env.example .env
+```
+
+### 3. Run FastAPI locally
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+### 4. Verify local endpoints
+
+```bash
+curl http://localhost:8000/health
+```
+
+### 5. Expose to GitHub with a tunnel
+
+```bash
+ngrok http 8000
+```
+
+Use the HTTPS URL from ngrok as your webhook URL:
+
+`https://<ngrok-id>.ngrok-free.app/webhook/github`
+
+### 6. Configure GitHub webhook
+
+- Repo Settings -> Webhooks -> Add webhook
+- Content type: `application/json`
+- Event: `Issue comments`
+- URL: ngrok endpoint above
+
+### 7. Trigger it from a PR comment
+
+Comment on a Pull Request with:
+
+`@CodeSense hello`
+
+The webhook response returns a hello-world style acceptance payload when:
+
+- event is `issue_comment`
+- comment belongs to a PR
+- body contains `@CodeSense`
+
 ## The Architectural Pillars
 
 - MCP (Model Context Protocol): The "Sensory System." It provides standardized access to the local file system, GitHub API, and Docker logs.
