@@ -18,6 +18,7 @@ class FileConfig(BaseModel):
 class Settings(BaseSettings):
     environment: str = Field(default="development", alias="ENVIRONMENT")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    log_file: str = Field(default="logs/codesense.log", alias="LOG_FILE")
     trusted_mode: bool = Field(default=True, alias="TRUSTED_MODE")
     github_token: SecretStr | None = Field(default=None, alias="GITHUB_TOKEN")
     model_name: str = Field(

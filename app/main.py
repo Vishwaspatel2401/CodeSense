@@ -13,7 +13,7 @@ from app.logging import configure_logging
 from app.queue import InMemoryJobQueue, WebhookJob
 from app.services.webhook_parser import parse_codesense_webhook
 
-configure_logging(settings.log_level)
+configure_logging(settings.log_level, settings.log_file)
 logger = logging.getLogger("codesense.webhook")
 
 

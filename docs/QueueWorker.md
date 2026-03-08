@@ -34,3 +34,7 @@ Initial reliability controls for POC:
 - Single consumer worker to keep behavior deterministic.
 - Structured logs for each state transition (`job_enqueued`, `job_started`, `job_finished`).
 - Attempt counter in state (`max_attempts=2`) to prevent infinite fail loops.
+
+## TODO (Post-POC)
+
+- Retry counter policy: if evaluator failure changes to a new error signature/class, do not count it as a retry attempt; only count repeated error classes toward `max_attempts`.
