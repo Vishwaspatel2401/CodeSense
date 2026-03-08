@@ -28,11 +28,12 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
         },
     )
 
-    changed_files = await fetch_pr_changed_files(
+    fetch_result = await fetch_pr_changed_files(
         repo_full_name=state.repo_full_name,
         pr_number=state.pr_number,
         token=token,
     )
+    changed_files = fetch_result.files
 
     if not changed_files:
         state.target_dossier = TargetDossier(
@@ -55,6 +56,9 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 "status": "completed",
                 "data": {
                     "changed_files": [],
+                    "github_api_error_type": fetch_result.error_type,
+                    "github_api_error_message": fetch_result.error_message,
+                    "github_api_http_status": fetch_result.http_status,
                     "primary_file": state.target_dossier.primary_file.filepath,
                     "context_file_count": len(state.target_dossier.context_files),
                     "risk_level": state.target_dossier.risk_level,
@@ -91,6 +95,9 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             "status": "completed",
             "data": {
                 "changed_files": changed_files,
+                "github_api_error_type": fetch_result.error_type,
+                "github_api_error_message": fetch_result.error_message,
+                "github_api_http_status": fetch_result.http_status,
                 "primary_file": state.target_dossier.primary_file.filepath,
                 "context_file_count": len(state.target_dossier.context_files),
                 "risk_level": state.target_dossier.risk_level,

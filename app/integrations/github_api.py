@@ -2,15 +2,38 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+import logging
+from dataclasses import dataclass
 from urllib import error, request
+
+
+logger = logging.getLogger("codesense.github_api")
+
+
+@dataclass(slots=True)
+class GitHubPRFilesFetchResult:
+    files: list[str]
+    error_type: str | None = None
+    error_message: str | None = None
+    http_status: int | None = None
 
 
 def _fetch_pr_changed_files_sync(
     *, repo_full_name: str, pr_number: int, token: str
-) -> list[str]:
-    if not token or "/" not in repo_full_name or pr_number <= 0:
-        return []
+) -> GitHubPRFilesFetchResult:
+    if not token:
+        return GitHubPRFilesFetchResult(
+            files=[],
+            error_type="auth_missing_token",
+            error_message="GITHUB_TOKEN is not configured.",
+        )
+
+    if "/" not in repo_full_name or pr_number <= 0:
+        return GitHubPRFilesFetchResult(
+            files=[],
+            error_type="invalid_input",
+            error_message="Invalid repo_full_name or pr_number.",
+        )
 
     url = f"https://api.github.com/repos/{repo_full_name}/pulls/{pr_number}/files?per_page=100"
     headers = {
@@ -24,11 +47,60 @@ def _fetch_pr_changed_files_sync(
     try:
         with request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-    except (error.URLError, TimeoutError, json.JSONDecodeError):
-        return []
+    except error.HTTPError as exc:
+        status = int(exc.code)
+        if status == 401:
+            return GitHubPRFilesFetchResult(
+                files=[],
+                error_type="auth_failed",
+                error_message="GitHub API returned 401 Unauthorized.",
+                http_status=status,
+            )
+        if status == 403:
+            return GitHubPRFilesFetchResult(
+                files=[],
+                error_type="access_denied_or_rate_limited",
+                error_message="GitHub API returned 403 Forbidden (permission or rate limit).",
+                http_status=status,
+            )
+        if status == 404:
+            return GitHubPRFilesFetchResult(
+                files=[],
+                error_type="repo_or_pr_not_found",
+                error_message="GitHub API returned 404 Not Found for repo or PR.",
+                http_status=status,
+            )
+        return GitHubPRFilesFetchResult(
+            files=[],
+            error_type="http_error",
+            error_message=f"GitHub API returned HTTP {status}.",
+            http_status=status,
+        )
+    except TimeoutError:
+        return GitHubPRFilesFetchResult(
+            files=[],
+            error_type="network_timeout",
+            error_message="Timed out calling GitHub API.",
+        )
+    except error.URLError as exc:
+        return GitHubPRFilesFetchResult(
+            files=[],
+            error_type="network_error",
+            error_message=f"Network error calling GitHub API: {exc.reason}",
+        )
+    except json.JSONDecodeError:
+        return GitHubPRFilesFetchResult(
+            files=[],
+            error_type="invalid_json",
+            error_message="GitHub API response was not valid JSON.",
+        )
 
     if not isinstance(payload, list):
-        return []
+        return GitHubPRFilesFetchResult(
+            files=[],
+            error_type="unexpected_payload",
+            error_message="GitHub API returned a non-list payload for PR files endpoint.",
+        )
 
     files: list[str] = []
     for item in payload:
@@ -37,18 +109,55 @@ def _fetch_pr_changed_files_sync(
         filename = item.get("filename")
         if isinstance(filename, str) and filename:
             files.append(filename)
-    return files
+    return GitHubPRFilesFetchResult(files=files)
 
 
 async def fetch_pr_changed_files(
     *, repo_full_name: str, pr_number: int, token: str | None
-) -> list[str]:
+) -> GitHubPRFilesFetchResult:
     if not token:
-        return []
+        result = GitHubPRFilesFetchResult(
+            files=[],
+            error_type="auth_missing_token",
+            error_message="GITHUB_TOKEN is not configured.",
+        )
+        logger.warning(
+            "GitHub PR files fetch failed",
+            extra={
+                "stage": "github_api_fetch",
+                "status": "failed",
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "error_type": result.error_type,
+                    "error_message": result.error_message,
+                    "http_status": result.http_status,
+                },
+            },
+        )
+        return result
 
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _fetch_pr_changed_files_sync,
         repo_full_name=repo_full_name,
         pr_number=pr_number,
         token=token,
     )
+
+    if result.error_type:
+        logger.warning(
+            "GitHub PR files fetch failed",
+            extra={
+                "stage": "github_api_fetch",
+                "status": "failed",
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "error_type": result.error_type,
+                    "error_message": result.error_message,
+                    "http_status": result.http_status,
+                },
+            },
+        )
+
+    return result
