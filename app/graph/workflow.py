@@ -3,12 +3,10 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from app.agents.hunter import run_hunter
 from app.graph.state import (
-    ContextFile,
     EvaluatorLogs,
     GitPatch,
-    PrimaryFile,
-    TargetDossier,
     WorkflowResult,
     WorkflowState,
 )
@@ -66,16 +64,7 @@ async def _run_timed_stage(stage_key: str, handler, state: WorkflowState) -> Wor
 
 
 async def _hunter_node(state: WorkflowState) -> WorkflowState:
-    state.target_dossier = TargetDossier(
-        bug_id=state.bug_id,
-        primary_file=PrimaryFile(filepath="unknown", suspected_lines=[1, 1]),
-        context_files=[
-            ContextFile(filepath="unknown", relevance_summary="POC placeholder context")
-        ],
-        risk_level=3,
-        hunter_analysis="POC hunter placeholder output.",
-    )
-    return state
+    return await run_hunter(state)
 
 
 async def _coder_node(state: WorkflowState) -> WorkflowState:
