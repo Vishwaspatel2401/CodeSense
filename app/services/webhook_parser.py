@@ -2,25 +2,60 @@ from __future__ import annotations
 
 from typing import Any
 
-
-def is_pr_comment_event(payload: dict[str, Any]) -> bool:
-    issue = payload.get("issue")
-    if not isinstance(issue, dict):
-        return False
-    return isinstance(issue.get("pull_request"), dict)
+from pydantic import BaseModel, ValidationError
 
 
-def extract_comment_body(payload: dict[str, Any]) -> str:
-    comment = payload.get("comment")
-    if not isinstance(comment, dict):
-        return ""
-
-    body = comment.get("body", "")
-    return body if isinstance(body, str) else ""
+class PullRequestRef(BaseModel):
+    url: str | None = None
 
 
-def should_trigger_codesense(payload: dict[str, Any], mention: str = "@CodeSense") -> bool:
-    if not is_pr_comment_event(payload):
-        return False
-    body = extract_comment_body(payload)
-    return mention.lower() in body.lower()
+class IssueRef(BaseModel):
+    number: int | None = None
+    pull_request: PullRequestRef | None = None
+
+
+class CommentRef(BaseModel):
+    body: str = ""
+
+
+class IssueCommentPayload(BaseModel):
+    issue: IssueRef
+    comment: CommentRef
+
+
+class WebhookParseResult(BaseModel):
+    accepted: bool
+    reason: str
+    payload: IssueCommentPayload | None = None
+
+
+def parse_codesense_webhook(
+    *, event_name: str | None, payload: dict[str, Any], mention: str = "@CodeSense"
+) -> WebhookParseResult:
+    if event_name != "issue_comment":
+        return WebhookParseResult(
+            accepted=False,
+            reason="Ignored: only issue_comment events are supported in POC",
+        )
+
+    try:
+        parsed = IssueCommentPayload.model_validate(payload)
+    except ValidationError:
+        return WebhookParseResult(
+            accepted=False,
+            reason="Ignored: malformed issue_comment payload",
+        )
+
+    if parsed.issue.pull_request is None:
+        return WebhookParseResult(
+            accepted=False,
+            reason="Ignored: issue_comment is not for a pull request",
+        )
+
+    if mention.lower() not in parsed.comment.body.lower():
+        return WebhookParseResult(
+            accepted=False,
+            reason="Ignored: not a PR comment with @CodeSense",
+        )
+
+    return WebhookParseResult(accepted=True, reason="Accepted", payload=parsed)

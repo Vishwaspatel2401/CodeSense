@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from app.config import file_config, settings
 from app.logging import configure_logging
 from app.queue import InMemoryJobQueue, WebhookJob
-from app.services.webhook_parser import should_trigger_codesense
+from app.services.webhook_parser import parse_codesense_webhook
 
 configure_logging(settings.log_level)
 logger = logging.getLogger("codesense.webhook")
@@ -78,29 +78,20 @@ async def github_webhook(
         },
     )
 
-    if x_github_event != "issue_comment":
+    parse_result = parse_codesense_webhook(event_name=x_github_event, payload=payload)
+    if not parse_result.accepted:
         return JSONResponse(
             status_code=200,
             content={
                 "request_id": request_id,
                 "ok": False,
-                "message": "Ignored: only issue_comment events are supported in POC",
-            },
-        )
-
-    if not should_trigger_codesense(payload):
-        return JSONResponse(
-            status_code=200,
-            content={
-                "request_id": request_id,
-                "ok": False,
-                "message": "Ignored: not a PR comment with @CodeSense",
+                "message": parse_result.reason,
             },
         )
 
     job = WebhookJob(
         request_id=request_id,
-        event_name=x_github_event,
+        event_name=x_github_event or "unknown",
         payload=payload,
         received_at=datetime.now(UTC),
     )
