@@ -42,6 +42,8 @@ This POC implements the architecture from `docs/Spec.md` with the following deci
 8. On failure, logs are returned to Coder (max 2 attempts total).
 9. On success/final failure, post transparent summary comment on the original PR.
 
+For queue & lifecycle worker refer docs/QueueWorker.md
+
 ## 3. Data Contracts
 
 The Spec contracts are preserved as-is:

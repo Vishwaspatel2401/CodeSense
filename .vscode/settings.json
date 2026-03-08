@@ -3,10 +3,5 @@
     "plaintext": false,
     "markdown": false,
     "scm": false
-  },
-  "files.exclude": {
-    ".env": true,
-    ".env.local": true,
-    ".env.*.local": true
   }
 }
