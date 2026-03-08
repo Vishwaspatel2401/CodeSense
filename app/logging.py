@@ -21,6 +21,10 @@ class JsonFormatter(logging.Formatter):
             if value is not None:
                 payload[field] = value
 
+        data = getattr(record, "data", None)
+        if data is not None:
+            payload["data"] = data
+
         return json.dumps(payload, separators=(",", ":"))
 
 
