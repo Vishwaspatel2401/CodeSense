@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class PrimaryFile(BaseModel):
+    filepath: str
+    suspected_lines: list[int] = Field(default_factory=list)
+
+
+class ContextFile(BaseModel):
+    filepath: str
+    relevance_summary: str
+
+
+class TargetDossier(BaseModel):
+    bug_id: str
+    primary_file: PrimaryFile
+    context_files: list[ContextFile] = Field(default_factory=list)
+    risk_level: int = Field(ge=1, le=10)
+    hunter_analysis: str
+
+
+class GitPatch(BaseModel):
+    target_branch: str
+    patch_content: str
+    test_command_to_run: str
+
+
+class EvaluatorLogs(BaseModel):
+    status: Literal["FAIL"]
+    exit_code: int
+    stack_trace: str
+    evaluator_feedback: str
+
+
+class WorkflowState(BaseModel):
+    request_id: str
+    bug_id: str
+    pr_number: int
+    repo_full_name: str
+    event_name: str
+    attempt_count: int = 0
+    max_attempts: int = 2
+    current_stage: str = "queued"
+    final_status: Literal["PENDING", "PASS", "FAIL"] = "PENDING"
+    stage_timings: dict[str, float] = Field(default_factory=dict)
+
+    target_dossier: TargetDossier | None = None
+    git_patch: GitPatch | None = None
+    evaluator_logs: EvaluatorLogs | None = None
+
+
+class WorkflowResult(BaseModel):
+    state: WorkflowState
+    success: bool

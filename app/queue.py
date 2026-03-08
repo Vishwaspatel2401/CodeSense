@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from app.graph.workflow import build_initial_state, run_workflow
+
 
 @dataclass(slots=True)
 class WebhookJob:
@@ -59,15 +61,20 @@ class InMemoryJobQueue:
             )
 
             try:
-                # Placeholder for Step 4+ graph execution.
-                await asyncio.sleep(1)
+                initial_state = build_initial_state(
+                    request_id=job.request_id,
+                    event_name=job.event_name,
+                    payload=job.payload,
+                )
+                result = await run_workflow(initial_state)
                 duration_ms = round((time.perf_counter() - start) * 1000, 2)
                 self._logger.info(
                     "Job finished",
                     extra={
                         "request_id": job.request_id,
+                        "bug_id": result.state.bug_id,
                         "stage": "job_finished",
-                        "status": "success",
+                        "status": "success" if result.success else "failed",
                         "duration_ms": duration_ms,
                     },
                 )
