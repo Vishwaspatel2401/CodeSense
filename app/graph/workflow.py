@@ -44,6 +44,8 @@ async def run_workflow(state: WorkflowState) -> WorkflowResult:
 
         state.current_stage = "coder"
         state = await _run_timed_stage("coder_completed", _coder_node, state)
+        if state.final_status == "FAIL":
+            return WorkflowResult(state=state, success=False)
 
         state.current_stage = "evaluator"
         state = await _run_timed_stage("evaluator_completed", _evaluator_node, state)
