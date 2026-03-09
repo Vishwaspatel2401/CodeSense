@@ -3,10 +3,9 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from app.agents.hunter import run_hunter
+from app.agents import run_coder, run_hunter
 from app.graph.state import (
     EvaluatorLogs,
-    GitPatch,
     WorkflowResult,
     WorkflowState,
 )
@@ -68,12 +67,7 @@ async def _hunter_node(state: WorkflowState) -> WorkflowState:
 
 
 async def _coder_node(state: WorkflowState) -> WorkflowState:
-    state.git_patch = GitPatch(
-        target_branch=f"codesense/pr-{state.pr_number}/{state.request_id[:8]}",
-        patch_content="diff --git a/file b/file\n--- a/file\n+++ b/file\n",
-        test_command_to_run="pytest -q",
-    )
-    return state
+    return await run_coder(state)
 
 
 async def _evaluator_node(state: WorkflowState) -> WorkflowState:
