@@ -3,12 +3,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from app.agents import run_coder, run_hunter
-from app.graph.state import (
-    EvaluatorLogs,
-    WorkflowResult,
-    WorkflowState,
-)
+from app.agents import run_coder, run_evaluator, run_hunter
+from app.graph.state import WorkflowResult, WorkflowState
 
 
 def build_initial_state(
@@ -73,16 +69,4 @@ async def _coder_node(state: WorkflowState) -> WorkflowState:
 
 
 async def _evaluator_node(state: WorkflowState) -> WorkflowState:
-    if state.attempt_count >= 2:
-        state.final_status = "PASS"
-        state.evaluator_logs = None
-        return state
-
-    state.final_status = "FAIL"
-    state.evaluator_logs = EvaluatorLogs(
-        status="FAIL",
-        exit_code=1,
-        stack_trace="POC simulated stack trace",
-        evaluator_feedback="POC evaluator feedback placeholder.",
-    )
-    return state
+    return await run_evaluator(state)

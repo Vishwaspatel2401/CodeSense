@@ -42,6 +42,10 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
 
     primary_file = dossier.primary_file.filepath
 
+    # Reset stale terminal state before producing a new candidate patch attempt.
+    if state.final_status == "FAIL":
+        state.final_status = "PENDING"
+
     logger.info(
         "Coder input",
         extra={
