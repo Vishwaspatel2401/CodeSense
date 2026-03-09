@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.graph.workflow import build_initial_state, run_workflow
+from app.services.pr_reporter import report_workflow_result
 
 
 @dataclass(slots=True)
@@ -67,6 +68,7 @@ class InMemoryJobQueue:
                     payload=job.payload,
                 )
                 result = await run_workflow(initial_state)
+                report_posted = await report_workflow_result(result.state)
                 duration_ms = round((time.perf_counter() - start) * 1000, 2)
                 self._logger.info(
                     "Job finished",
@@ -76,6 +78,10 @@ class InMemoryJobQueue:
                         "stage": "job_finished",
                         "status": "success" if result.success else "failed",
                         "duration_ms": duration_ms,
+                        "data": {
+                            "pr_comment_posted": report_posted,
+                            "final_status": result.state.final_status,
+                        },
                     },
                 )
             except Exception as exc:  # pragma: no cover - defensive logging
