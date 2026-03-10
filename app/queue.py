@@ -81,6 +81,7 @@ class InMemoryJobQueue:
                         "data": {
                             "pr_comment_posted": report_posted,
                             "final_status": result.state.final_status,
+                            "stage_timings": result.state.stage_timings,
                         },
                     },
                 )

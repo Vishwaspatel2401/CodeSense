@@ -38,6 +38,7 @@ def _build_report_body(
     context_paths = [item.filepath for item in dossier.context_files] if dossier else []
     branch = patch.target_branch if patch else codesense_branch
     test_command = patch.test_command_to_run if patch else "n/a"
+    timing_items = sorted(state.stage_timings.items(), key=lambda item: item[0])
 
     lines = [
         "## CodeSense POC Run Summary",
@@ -67,6 +68,13 @@ def _build_report_body(
             f"- Test command: `{test_command}`",
         ]
     )
+
+    lines.extend(["", "### Stage Timings"])
+    if timing_items:
+        for key, ms in timing_items:
+            lines.append(f"- `{key}`: `{ms} ms`")
+    else:
+        lines.append("- none")
 
     if include_pr_automation:
         lines.extend(
@@ -231,6 +239,7 @@ async def report_workflow_result(state: WorkflowState) -> bool:
                 "data": {
                     "repo_full_name": state.repo_full_name,
                     "pr_number": state.pr_number,
+                    "stage_timings": state.stage_timings,
                 },
             },
         )

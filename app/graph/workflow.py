@@ -39,12 +39,22 @@ async def run_workflow(state: WorkflowState) -> WorkflowResult:
         state.attempt_count += 1
 
         state.current_stage = "coder"
-        state = await _run_timed_stage("coder_completed", _coder_node, state)
+        state = await _run_timed_stage(
+            "coder_completed",
+            _coder_node,
+            state,
+            detail_stage_key=f"coder_attempt_{state.attempt_count}_completed",
+        )
         if state.final_status == "FAIL":
             return WorkflowResult(state=state, success=False)
 
         state.current_stage = "evaluator"
-        state = await _run_timed_stage("evaluator_completed", _evaluator_node, state)
+        state = await _run_timed_stage(
+            "evaluator_completed",
+            _evaluator_node,
+            state,
+            detail_stage_key=f"evaluator_attempt_{state.attempt_count}_completed",
+        )
 
         if state.final_status == "PASS":
             return WorkflowResult(state=state, success=True)
@@ -53,10 +63,18 @@ async def run_workflow(state: WorkflowState) -> WorkflowResult:
     return WorkflowResult(state=state, success=False)
 
 
-async def _run_timed_stage(stage_key: str, handler, state: WorkflowState) -> WorkflowState:
+async def _run_timed_stage(
+    stage_key: str,
+    handler,
+    state: WorkflowState,
+    detail_stage_key: str | None = None,
+) -> WorkflowState:
     start = time.perf_counter()
     updated = await handler(state)
-    updated.stage_timings[stage_key] = round((time.perf_counter() - start) * 1000, 2)
+    elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+    updated.stage_timings[stage_key] = elapsed_ms
+    if detail_stage_key:
+        updated.stage_timings[detail_stage_key] = elapsed_ms
     return updated
 
 
