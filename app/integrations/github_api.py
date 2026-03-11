@@ -38,6 +38,18 @@ class GitHubPRHeadResult:
 
 
 @dataclass(slots=True)
+class GitHubPRCheckoutResult:
+    found: bool
+    head_sha: str | None = None
+    head_ref: str | None = None
+    base_ref: str | None = None
+    clone_url: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+    http_status: int | None = None
+
+
+@dataclass(slots=True)
 class GitHubBranchCreateResult:
     created: bool
     branch_name: str
@@ -188,6 +200,190 @@ async def fetch_pr_changed_files(
             "GitHub PR files fetch failed",
             extra={
                 "stage": "github_api_fetch",
+                "status": "failed",
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "error_type": result.error_type,
+                    "error_message": result.error_message,
+                    "http_status": result.http_status,
+                },
+            },
+        )
+
+    return result
+
+
+def _fetch_pr_checkout_sync(
+    *, repo_full_name: str, pr_number: int, token: str
+) -> GitHubPRCheckoutResult:
+    if not token:
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="auth_missing_token",
+            error_message="GITHUB_TOKEN is not configured.",
+        )
+    if "/" not in repo_full_name or pr_number <= 0:
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="invalid_input",
+            error_message="Invalid repo_full_name or pr_number.",
+        )
+
+    url = f"https://api.github.com/repos/{repo_full_name}/pulls/{pr_number}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "codesense-poc",
+    }
+    req = request.Request(url=url, headers=headers, method="GET")
+
+    try:
+        with request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except error.HTTPError as exc:
+        status = int(exc.code)
+        if status == 401:
+            return GitHubPRCheckoutResult(
+                found=False,
+                error_type="auth_failed",
+                error_message="GitHub API returned 401 Unauthorized.",
+                http_status=status,
+            )
+        if status == 403:
+            return GitHubPRCheckoutResult(
+                found=False,
+                error_type="access_denied_or_rate_limited",
+                error_message="GitHub API returned 403 Forbidden (permission or rate limit).",
+                http_status=status,
+            )
+        if status == 404:
+            return GitHubPRCheckoutResult(
+                found=False,
+                error_type="repo_or_pr_not_found",
+                error_message="GitHub API returned 404 Not Found for repo or PR.",
+                http_status=status,
+            )
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="http_error",
+            error_message=f"GitHub PR API returned HTTP {status}.",
+            http_status=status,
+        )
+    except TimeoutError:
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="network_timeout",
+            error_message="Timed out calling GitHub PR API.",
+        )
+    except error.URLError as exc:
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="network_error",
+            error_message=f"Network error calling GitHub PR API: {exc.reason}",
+        )
+    except json.JSONDecodeError:
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="invalid_json",
+            error_message="GitHub PR API response was not valid JSON.",
+        )
+
+    if not isinstance(payload, dict):
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="unexpected_payload",
+            error_message="GitHub PR API returned unexpected payload.",
+        )
+
+    raw_head = payload.get("head")
+    raw_base = payload.get("base")
+    head: dict[str, object] = raw_head if isinstance(raw_head, dict) else {}
+    base: dict[str, object] = raw_base if isinstance(raw_base, dict) else {}
+
+    raw_head_sha = head.get("sha")
+    raw_head_ref = head.get("ref")
+    raw_base_ref = base.get("ref")
+
+    raw_head_repo = head.get("repo")
+    head_repo: dict[str, object] = (
+        raw_head_repo if isinstance(raw_head_repo, dict) else {}
+    )
+    raw_clone_url = head_repo.get("clone_url")
+
+    head_sha = raw_head_sha if isinstance(raw_head_sha, str) else None
+    head_ref = raw_head_ref if isinstance(raw_head_ref, str) else None
+    base_ref = raw_base_ref if isinstance(raw_base_ref, str) else None
+    clone_url = raw_clone_url if isinstance(raw_clone_url, str) else None
+
+    if not head_sha or not clone_url:
+        return GitHubPRCheckoutResult(
+            found=False,
+            error_type="missing_checkout_info",
+            error_message="PR checkout metadata missing head sha or clone url.",
+        )
+
+    return GitHubPRCheckoutResult(
+        found=True,
+        head_sha=head_sha,
+        head_ref=head_ref,
+        base_ref=base_ref,
+        clone_url=clone_url,
+    )
+
+
+async def fetch_pr_checkout(
+    *, repo_full_name: str, pr_number: int, token: str | None
+) -> GitHubPRCheckoutResult:
+    if not token:
+        result = GitHubPRCheckoutResult(
+            found=False,
+            error_type="auth_missing_token",
+            error_message="GITHUB_TOKEN is not configured.",
+        )
+        logger.warning(
+            "GitHub PR checkout fetch failed",
+            extra={
+                "stage": "github_api_pr_checkout",
+                "status": "failed",
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "error_type": result.error_type,
+                    "error_message": result.error_message,
+                    "http_status": result.http_status,
+                },
+            },
+        )
+        return result
+
+    result = await asyncio.to_thread(
+        _fetch_pr_checkout_sync,
+        repo_full_name=repo_full_name,
+        pr_number=pr_number,
+        token=token,
+    )
+
+    if result.found:
+        logger.info(
+            "GitHub PR checkout fetched",
+            extra={
+                "stage": "github_api_pr_checkout",
+                "status": "ok",
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "head_ref": result.head_ref,
+                    "base_ref": result.base_ref,
+                },
+            },
+        )
+    else:
+        logger.warning(
+            "GitHub PR checkout fetch failed",
+            extra={
+                "stage": "github_api_pr_checkout",
                 "status": "failed",
                 "data": {
                     "repo_full_name": repo_full_name,
