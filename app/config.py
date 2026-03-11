@@ -11,8 +11,19 @@ class TestingConfig(BaseModel):
     command: str = Field(default="pytest -q")
 
 
+class SandboxConfig(BaseModel):
+    image: str = Field(default="python:3.12-slim")
+    setup_command: str | None = Field(default=None)
+    timeout_seconds: int = Field(default=300, ge=1)
+    memory_limit_mb: int = Field(default=1024, ge=128)
+    cpu_limit: float = Field(default=1.0, gt=0)
+    network_enabled: bool = Field(default=False)
+    cleanup_after_run: bool = Field(default=True)
+
+
 class FileConfig(BaseModel):
     testing: TestingConfig = Field(default_factory=TestingConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 
 
 class Settings(BaseSettings):
