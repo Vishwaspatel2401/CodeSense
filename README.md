@@ -4,6 +4,12 @@
 
 This repository now includes a minimal FastAPI webhook service for the first POC milestone.
 
+### Host prerequisites
+
+- Docker Engine installed and running (`docker info` succeeds).
+- User has permission to access Docker daemon.
+- GitHub token configured in `.env` for PR file reads/comments/branch and draft PR creation.
+
 ### 1. Install dependencies
 
 ```bash
@@ -17,6 +23,8 @@ pip install -r requirements.txt
 ```bash
 cp .env.example .env
 ```
+
+Set `GITHUB_TOKEN` in `.env` before running webhook flows against real repositories.
 
 ### 3. Run FastAPI locally
 
@@ -58,6 +66,11 @@ The webhook response returns a hello-world style acceptance payload when:
 - event is `issue_comment`
 - comment belongs to a PR
 - body contains `@CodeSense`
+
+Evaluator runtime note:
+
+- Sandbox execution is implemented via the native Python Docker SDK (`docker` package).
+- Current `codesense.yaml` test command disables pytest cache/bytecode writes for stable cleanup on mounted temp workspaces.
 
 ## The Architectural Pillars
 

@@ -16,7 +16,7 @@ This POC implements the architecture from `docs/Spec.md` with the following deci
 - State is in-memory only for POC; Redis/SQLite noted as future upgrade.
 - Results are posted as PR comments (no PR description update required).
 - Structured logs include `request_id`, `bug_id`, and stage timings.
-- Sandbox constraints are explicitly deferred to a later phase.
+- Sandbox implementation for this POC uses the native Python Docker SDK (Option 1).
 
 ## 2. POC Architecture
 
@@ -26,9 +26,8 @@ This POC implements the architecture from `docs/Spec.md` with the following deci
 - In-memory job queue + background worker loop
 - LangGraph state machine (Hunter -> Coder -> Evaluator with fail loop)
 - LiteLLM model client (single configured model)
-- MCP clients:
-	- GitHub MCP server (repo reads, branch creation, commits, PR comments)
-	- Docker MCP server (run validation in container)
+- GitHub REST integration (branch creation, draft PR, PR comments)
+- Native Docker SDK integration for sandbox validation
 
 ### Runtime Flow
 
@@ -38,7 +37,7 @@ This POC implements the architecture from `docs/Spec.md` with the following deci
 4. Worker starts graph execution with `request_id` and `bug_id`.
 5. Hunter builds `Target_Dossier` from PR diff files only.
 6. Coder creates unified patch + constrained `test_command_to_run`.
-7. Evaluator applies patch, runs configured test command in Docker.
+7. Evaluator applies patch, runs configured test command in Docker via Python SDK.
 8. On failure, logs are returned to Coder (max 2 attempts total).
 9. On success/final failure, post transparent summary comment on the original PR.
 
@@ -114,6 +113,15 @@ Minimum stages:
 - `pr_comment_posted`
 - `job_finished`
 
+Sandbox stages:
+
+- `sandbox_prepare`
+- `sandbox_patch_apply`
+- `sandbox_test_run`
+- `sandbox_cleanup`
+
+Sandbox logs include timeout/error classification through `error_type` and `error_classification` fields.
+
 ## 7. POC Directory Skeleton
 
 ```text
@@ -131,12 +139,12 @@ codesense/
 			coder.py
 			evaluator.py
 		integrations/
-			mcp_github.py
-			mcp_docker.py
+			github_api.py
 			llm.py
 		services/
 			webhook_parser.py
 			pr_reporter.py
+			docker_executor.py
 	codesense.yaml            # constrained test command
 	.env.example
 	requirements.txt
@@ -159,9 +167,13 @@ codesense/
 
 - Webhook signature verification (`X-Hub-Signature-256`)
 - Persistent queue/state storage (Redis/SQLite)
-- Strict Docker sandbox resource/network controls
+- Strict sandbox hardening beyond current resource/network config (seccomp/rootless/isolated host)
 - Secondary PR automation beyond branch + report comment
 
-## 10. MCP Setup Note
+## 10. Host Prerequisites
 
-MCP server installation and auth wiring are intentionally deferred to the implementation phase. At that stage, exact commands and environment variables will be added to the runbook so setup can be executed step by step on EC2.
+For Option 1 (native Docker SDK) the host must have:
+
+- Docker Engine installed and running.
+- Current user allowed to access Docker daemon (`docker` group or equivalent).
+- GitHub token configured for PR metadata and reporting actions.

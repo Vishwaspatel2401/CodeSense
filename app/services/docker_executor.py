@@ -23,6 +23,7 @@ class SandboxExecutionResult:
     duration_ms: float
     error_type: str | None = None
     error_message: str | None = None
+    error_classification: str | None = None
 
 
 def _truncate(text: str, *, limit: int = 12000) -> str:
@@ -53,9 +54,55 @@ def _run_cmd(
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _classify_error(error_type: str | None) -> str | None:
+    if not error_type:
+        return None
+
+    timeout_errors = {"timeout"}
+    infra_errors = {"docker_sdk_missing", "docker_error", "checkout_failed"}
+    scm_errors = {"git_clone_failed", "git_fetch_failed", "git_checkout_failed"}
+    patch_errors = {"patch_check_failed", "patch_apply_failed"}
+    runtime_errors = {"container_error", "test_command_failed"}
+
+    if error_type in timeout_errors:
+        return "timeout"
+    if error_type in infra_errors:
+        return "infrastructure"
+    if error_type in scm_errors:
+        return "scm"
+    if error_type in patch_errors:
+        return "patch"
+    if error_type in runtime_errors:
+        return "runtime"
+    return "unknown"
+
+
+def _result(
+    *,
+    success: bool,
+    exit_code: int,
+    stdout: str,
+    stderr: str,
+    start: float,
+    error_type: str | None = None,
+    error_message: str | None = None,
+) -> SandboxExecutionResult:
+    return SandboxExecutionResult(
+        success=success,
+        exit_code=exit_code,
+        stdout=_truncate(stdout),
+        stderr=_truncate(stderr),
+        duration_ms=round((time.perf_counter() - start) * 1000, 2),
+        error_type=error_type,
+        error_message=error_message,
+        error_classification=_classify_error(error_type),
+    )
+
+
 def _execute_sync(
     *,
     request_id: str,
+    bug_id: str,
     repo_full_name: str,
     pr_number: int,
     patch_content: str,
@@ -66,17 +113,19 @@ def _execute_sync(
     github_token: str | None,
 ) -> SandboxExecutionResult:
     start = time.perf_counter()
+    patch_apply_start = 0.0
+    cleanup_start = 0.0
 
     try:
         import docker  # type: ignore
         from docker.errors import APIError, ContainerError, DockerException, ImageNotFound  # type: ignore
     except Exception as exc:  # pragma: no cover - environment dependency
-        return SandboxExecutionResult(
+        return _result(
             success=False,
             exit_code=90,
             stdout="",
             stderr="",
-            duration_ms=round((time.perf_counter() - start) * 1000, 2),
+            start=start,
             error_type="docker_sdk_missing",
             error_message=f"Docker SDK unavailable: {exc}",
         )
@@ -91,56 +140,89 @@ def _execute_sync(
         workdir.parent.mkdir(parents=True, exist_ok=True)
 
         clone_url = _auth_clone_url(clone_url, github_token)
-        rc, out, err = _run_cmd(
-            ["git", "clone", "--depth", "1", clone_url, str(workdir)],
-            cwd=Path(tmp),
-            timeout_seconds=sandbox.timeout_seconds,
-        )
+        try:
+            rc, out, err = _run_cmd(
+                ["git", "clone", "--depth", "1", clone_url, str(workdir)],
+                cwd=Path(tmp),
+                timeout_seconds=sandbox.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            return _result(
+                success=False,
+                exit_code=97,
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
+                error_type="timeout",
+                error_message="Sandbox execution timed out during git clone.",
+            )
         stdout += out
         stderr += err
         if rc != 0:
-            return SandboxExecutionResult(
+            return _result(
                 success=False,
                 exit_code=92,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="git_clone_failed",
                 error_message="Failed to clone repository for sandbox evaluation.",
             )
 
-        rc, out, err = _run_cmd(
-            ["git", "fetch", "--depth", "1", "origin", head_sha],
-            cwd=workdir,
-            timeout_seconds=sandbox.timeout_seconds,
-        )
+        try:
+            rc, out, err = _run_cmd(
+                ["git", "fetch", "--depth", "1", "origin", head_sha],
+                cwd=workdir,
+                timeout_seconds=sandbox.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            return _result(
+                success=False,
+                exit_code=97,
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
+                error_type="timeout",
+                error_message="Sandbox execution timed out during git fetch.",
+            )
         stdout += out
         stderr += err
         if rc != 0:
-            return SandboxExecutionResult(
+            return _result(
                 success=False,
                 exit_code=93,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="git_fetch_failed",
                 error_message="Failed to fetch PR head SHA.",
             )
 
-        rc, out, err = _run_cmd(
-            ["git", "checkout", "--detach", head_sha],
-            cwd=workdir,
-            timeout_seconds=sandbox.timeout_seconds,
-        )
+        try:
+            rc, out, err = _run_cmd(
+                ["git", "checkout", "--detach", head_sha],
+                cwd=workdir,
+                timeout_seconds=sandbox.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            return _result(
+                success=False,
+                exit_code=97,
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
+                error_type="timeout",
+                error_message="Sandbox execution timed out during git checkout.",
+            )
         stdout += out
         stderr += err
         if rc != 0:
-            return SandboxExecutionResult(
+            return _result(
                 success=False,
                 exit_code=94,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="git_checkout_failed",
                 error_message="Failed to checkout PR head SHA.",
             )
@@ -148,41 +230,143 @@ def _execute_sync(
         patch_path = workdir / "codesense.patch"
         patch_path.write_text(patch_content, encoding="utf-8")
 
-        rc, out, err = _run_cmd(
-            ["git", "apply", "--check", str(patch_path)],
-            cwd=workdir,
-            timeout_seconds=sandbox.timeout_seconds,
-        )
+        patch_apply_start = time.perf_counter()
+        try:
+            rc, out, err = _run_cmd(
+                ["git", "apply", "--check", str(patch_path)],
+                cwd=workdir,
+                timeout_seconds=sandbox.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "Sandbox patch apply failed",
+                extra={
+                    "request_id": request_id,
+                    "bug_id": bug_id,
+                    "stage": "sandbox_patch_apply",
+                    "status": "failed",
+                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
+                    "data": {
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "error_type": "timeout",
+                        "error_classification": "timeout",
+                    },
+                },
+            )
+            return _result(
+                success=False,
+                exit_code=97,
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
+                error_type="timeout",
+                error_message="Sandbox execution timed out during patch check.",
+            )
         stdout += out
         stderr += err
         if rc != 0:
-            return SandboxExecutionResult(
+            logger.warning(
+                "Sandbox patch apply failed",
+                extra={
+                    "request_id": request_id,
+                    "bug_id": bug_id,
+                    "stage": "sandbox_patch_apply",
+                    "status": "failed",
+                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
+                    "data": {
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "error_type": "patch_check_failed",
+                        "error_classification": "patch",
+                    },
+                },
+            )
+            return _result(
                 success=False,
                 exit_code=95,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="patch_check_failed",
                 error_message="Patch failed git apply --check.",
             )
 
-        rc, out, err = _run_cmd(
-            ["git", "apply", str(patch_path)],
-            cwd=workdir,
-            timeout_seconds=sandbox.timeout_seconds,
-        )
+        try:
+            rc, out, err = _run_cmd(
+                ["git", "apply", str(patch_path)],
+                cwd=workdir,
+                timeout_seconds=sandbox.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "Sandbox patch apply failed",
+                extra={
+                    "request_id": request_id,
+                    "bug_id": bug_id,
+                    "stage": "sandbox_patch_apply",
+                    "status": "failed",
+                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
+                    "data": {
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "error_type": "timeout",
+                        "error_classification": "timeout",
+                    },
+                },
+            )
+            return _result(
+                success=False,
+                exit_code=97,
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
+                error_type="timeout",
+                error_message="Sandbox execution timed out during patch apply.",
+            )
         stdout += out
         stderr += err
         if rc != 0:
-            return SandboxExecutionResult(
+            logger.warning(
+                "Sandbox patch apply failed",
+                extra={
+                    "request_id": request_id,
+                    "bug_id": bug_id,
+                    "stage": "sandbox_patch_apply",
+                    "status": "failed",
+                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
+                    "data": {
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "error_type": "patch_apply_failed",
+                        "error_classification": "patch",
+                    },
+                },
+            )
+            return _result(
                 success=False,
                 exit_code=96,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="patch_apply_failed",
                 error_message="Patch failed to apply.",
             )
+
+        logger.info(
+            "Sandbox patch applied",
+            extra={
+                "request_id": request_id,
+                "bug_id": bug_id,
+                "stage": "sandbox_patch_apply",
+                "status": "success",
+                "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                },
+            },
+        )
 
         setup = sandbox.setup_command.strip() if sandbox.setup_command else ""
         runner = test_command
@@ -196,10 +380,11 @@ def _execute_sync(
                 logger.info(
                     "Sandbox image missing locally; pulling",
                     extra={
+                        "request_id": request_id,
+                        "bug_id": bug_id,
                         "stage": "sandbox_prepare",
                         "status": "running",
                         "data": {
-                            "request_id": request_id,
                             "repo_full_name": repo_full_name,
                             "image": sandbox.image,
                         },
@@ -225,12 +410,12 @@ def _execute_sync(
             logs = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
             stdout += logs
 
-            return SandboxExecutionResult(
+            return _result(
                 success=status_code == 0,
                 exit_code=status_code,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type=None if status_code == 0 else "test_command_failed",
                 error_message=None if status_code == 0 else "Sandbox test command exited non-zero.",
             )
@@ -243,51 +428,76 @@ def _execute_sync(
             else:
                 logs = ""
             stderr += logs
-            return SandboxExecutionResult(
+            return _result(
                 success=False,
                 exit_code=int(exc.exit_status),
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="container_error",
                 error_message="Container command failed.",
             )
         except subprocess.TimeoutExpired:
-            return SandboxExecutionResult(
+            return _result(
                 success=False,
                 exit_code=97,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="timeout",
                 error_message="Sandbox execution timed out.",
             )
         except (DockerException, APIError) as exc:
-            return SandboxExecutionResult(
+            return _result(
                 success=False,
                 exit_code=98,
-                stdout=_truncate(stdout),
-                stderr=_truncate(stderr),
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
                 error_type="docker_error",
                 error_message=f"Docker execution failed: {exc}",
             )
         finally:
+            cleanup_start = time.perf_counter()
+            cleanup_status = "success"
+            cleanup_error: str | None = None
+
             if sandbox.cleanup_after_run and container is not None:
                 try:
                     container.remove(force=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    cleanup_status = "failed"
+                    cleanup_error = str(exc)
             if client is not None:
                 try:
                     client.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    cleanup_status = "failed"
+                    cleanup_error = cleanup_error or str(exc)
+
+            logger.info(
+                "Sandbox cleanup finished",
+                extra={
+                    "request_id": request_id,
+                    "bug_id": bug_id,
+                    "stage": "sandbox_cleanup",
+                    "status": cleanup_status,
+                    "duration_ms": round((time.perf_counter() - cleanup_start) * 1000, 2),
+                    "data": {
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "cleanup_after_run": sandbox.cleanup_after_run,
+                        "error_classification": "infrastructure" if cleanup_error else None,
+                        "error_message": cleanup_error,
+                    },
+                },
+            )
 
 
 async def execute_patch_in_sandbox(
     *,
     request_id: str,
+    bug_id: str,
     repo_full_name: str,
     pr_number: int,
     patch_content: str,
@@ -295,10 +505,13 @@ async def execute_patch_in_sandbox(
     sandbox: SandboxConfig,
     github_token: str | None,
 ) -> SandboxExecutionResult:
+    prepare_start = time.perf_counter()
+
     logger.info(
         "Sandbox execution requested",
         extra={
             "request_id": request_id,
+            "bug_id": bug_id,
             "stage": "sandbox_prepare",
             "status": "running",
             "data": {
@@ -317,7 +530,7 @@ async def execute_patch_in_sandbox(
         token=github_token,
     )
     if not checkout.found or not checkout.clone_url or not checkout.head_sha:
-        return SandboxExecutionResult(
+        failure_result = SandboxExecutionResult(
             success=False,
             exit_code=91,
             stdout="",
@@ -326,11 +539,48 @@ async def execute_patch_in_sandbox(
             error_type=checkout.error_type or "checkout_failed",
             error_message=checkout.error_message
             or "Unable to fetch PR checkout metadata.",
+            error_classification=_classify_error(checkout.error_type or "checkout_failed"),
         )
+
+        logger.warning(
+            "Sandbox prepare failed",
+            extra={
+                "request_id": request_id,
+                "bug_id": bug_id,
+                "stage": "sandbox_prepare",
+                "status": "failed",
+                "duration_ms": round((time.perf_counter() - prepare_start) * 1000, 2),
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "error_type": failure_result.error_type,
+                    "error_classification": failure_result.error_classification,
+                    "error_message": failure_result.error_message,
+                },
+            },
+        )
+        return failure_result
+
+    logger.info(
+        "Sandbox prepare completed",
+        extra={
+            "request_id": request_id,
+            "bug_id": bug_id,
+            "stage": "sandbox_prepare",
+            "status": "ready",
+            "duration_ms": round((time.perf_counter() - prepare_start) * 1000, 2),
+            "data": {
+                "repo_full_name": repo_full_name,
+                "pr_number": pr_number,
+                "head_sha": checkout.head_sha,
+            },
+        },
+    )
 
     result = await asyncio.to_thread(
         _execute_sync,
         request_id=request_id,
+        bug_id=bug_id,
         repo_full_name=repo_full_name,
         pr_number=pr_number,
         patch_content=patch_content,
@@ -345,6 +595,7 @@ async def execute_patch_in_sandbox(
         "Sandbox execution finished",
         extra={
             "request_id": request_id,
+            "bug_id": bug_id,
             "stage": "sandbox_test_run",
             "status": "success" if result.success else "failed",
             "duration_ms": result.duration_ms,
@@ -353,6 +604,7 @@ async def execute_patch_in_sandbox(
                 "pr_number": pr_number,
                 "exit_code": result.exit_code,
                 "error_type": result.error_type,
+                "error_classification": result.error_classification,
                 "error_message": result.error_message,
             },
         },

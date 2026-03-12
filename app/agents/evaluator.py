@@ -115,6 +115,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
 
     sandbox_result = await execute_patch_in_sandbox(
         request_id=state.request_id,
+        bug_id=state.bug_id,
         repo_full_name=state.repo_full_name,
         pr_number=state.pr_number,
         patch_content=patch.patch_content,
