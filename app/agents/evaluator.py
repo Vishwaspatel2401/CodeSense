@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 
-from app.config import file_config
+from app.config import file_config, settings
 from app.graph.state import EvaluatorLogs, WorkflowState
+from app.services.docker_executor import execute_patch_in_sandbox
 
 logger = logging.getLogger("codesense.evaluator")
 
@@ -17,7 +18,9 @@ def _is_patch_contract_valid(patch_content: str) -> bool:
 
 async def run_evaluator(state: WorkflowState) -> WorkflowState:
     configured_test_command = file_config.testing.command
+    sandbox_config = file_config.sandbox
     patch = state.git_patch
+    token = settings.github_token.get_secret_value() if settings.github_token else None
 
     logger.info(
         "Evaluator input",
@@ -30,6 +33,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 "attempt_count": state.attempt_count,
                 "git_patch_present": patch is not None,
                 "configured_test_command": configured_test_command,
+                "sandbox_image": sandbox_config.image,
             },
         },
     )
@@ -109,7 +113,17 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
-    if state.attempt_count >= state.max_attempts:
+    sandbox_result = await execute_patch_in_sandbox(
+        request_id=state.request_id,
+        repo_full_name=state.repo_full_name,
+        pr_number=state.pr_number,
+        patch_content=patch.patch_content,
+        test_command=patch.test_command_to_run,
+        sandbox=sandbox_config,
+        github_token=token,
+    )
+
+    if sandbox_result.success:
         state.final_status = "PASS"
         state.evaluator_logs = None
         logger.info(
@@ -123,17 +137,25 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                     "attempt_count": state.attempt_count,
                     "result": "PASS",
                     "test_command": patch.test_command_to_run,
+                    "exit_code": sandbox_result.exit_code,
+                    "duration_ms": sandbox_result.duration_ms,
                 },
             },
         )
         return state
 
     state.final_status = "FAIL"
+    combined_trace = "\n".join(
+        chunk for chunk in [sandbox_result.stderr, sandbox_result.stdout] if chunk
+    ) or "Sandbox failed without stdout/stderr output."
     state.evaluator_logs = EvaluatorLogs(
         status="FAIL",
-        exit_code=1,
-        stack_trace="POC deterministic evaluator failure before final attempt.",
-        evaluator_feedback="Evaluator simulated failure; reroute to coder.",
+        exit_code=sandbox_result.exit_code,
+        stack_trace=combined_trace,
+        evaluator_feedback=(
+            sandbox_result.error_message
+            or "Sandbox execution failed; inspect stack trace for details."
+        ),
     )
     logger.info(
         "Evaluator output",
@@ -147,6 +169,8 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 "result": "FAIL",
                 "exit_code": state.evaluator_logs.exit_code,
                 "feedback": state.evaluator_logs.evaluator_feedback,
+                "error_type": sandbox_result.error_type,
+                "duration_ms": sandbox_result.duration_ms,
             },
         },
     )

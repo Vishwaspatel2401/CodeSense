@@ -9,11 +9,19 @@ logger = logging.getLogger("codesense.coder")
 
 
 def _build_deterministic_patch(primary_file: str) -> str:
-    target_file = primary_file if primary_file and primary_file != "unknown" else "README.md"
+    target_file = "codesense_poc_marker.txt"
+    marker = (
+        f"CodeSense POC marker for {primary_file}"
+        if primary_file and primary_file != "unknown"
+        else "CodeSense POC marker"
+    )
     return (
         f"diff --git a/{target_file} b/{target_file}\n"
-        f"--- a/{target_file}\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
         f"+++ b/{target_file}\n"
+        "@@ -0,0 +1 @@\n"
+        f"+{marker}\n"
     )
 
 
