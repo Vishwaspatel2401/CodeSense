@@ -8,7 +8,7 @@ This repository now includes a minimal FastAPI webhook service for the first POC
 
 - Docker Engine installed and running (`docker info` succeeds).
 - User has permission to access Docker daemon.
-- GitHub token configured in `.env` for PR file reads/comments/branch and draft PR creation.
+- GitHub Personal Access Token (classic) configured in `.env` for PR file reads/comments/branch and draft PR creation.
 
 ### 1. Install dependencies
 
@@ -25,6 +25,15 @@ cp .env.example .env
 ```
 
 Set `GITHUB_TOKEN` in `.env` before running webhook flows against real repositories.
+
+Token details (important):
+
+- Use a **GitHub Personal Access Token (classic)**, not a fine-grained token.
+- Create it at: GitHub -> Settings -> Developer settings -> Personal access tokens -> Tokens (classic).
+- Required scopes:
+  - `repo` for private repositories.
+  - `public_repo` is sufficient only if you will access public repositories only.
+- Keep this token server-side only; do not expose it in client code or logs.
 
 ### 3. Run FastAPI locally
 
