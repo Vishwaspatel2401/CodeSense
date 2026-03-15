@@ -1,0 +1,9 @@
+# Ignore the environment file
+.env
+
+# Ignore all files in a specific secrets folder
+**/secrets/*
+
+# Ignore specific file types
+*.pem
+*.key

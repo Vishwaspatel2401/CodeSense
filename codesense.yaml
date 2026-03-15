@@ -1,0 +1,11 @@
+testing:
+  command: "PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider"
+
+sandbox:
+  image: "python:3.12-slim"
+  setup_command: "python -m pip install --disable-pip-version-check --no-cache-dir -q pytest"
+  timeout_seconds: 300
+  memory_limit_mb: 1024
+  cpu_limit: 1.0
+  network_enabled: true
+  cleanup_after_run: true

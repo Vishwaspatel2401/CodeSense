@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import logging
+
+from app.config import file_config, settings
+from app.graph.state import EvaluatorLogs, WorkflowState
+from app.services.docker_executor import execute_patch_in_sandbox
+
+logger = logging.getLogger("codesense.evaluator")
+
+
+def _is_patch_contract_valid(patch_content: str) -> bool:
+    if not patch_content:
+        return False
+    lines = patch_content.splitlines()
+    return bool(lines) and lines[0].startswith("diff --git ")
+
+
+async def run_evaluator(state: WorkflowState) -> WorkflowState:
+    configured_test_command = file_config.testing.command
+    sandbox_config = file_config.sandbox
+    patch = state.git_patch
+    token = settings.github_token.get_secret_value() if settings.github_token else None
+
+    logger.info(
+        "Evaluator input",
+        extra={
+            "request_id": state.request_id,
+            "bug_id": state.bug_id,
+            "stage": "evaluator_input",
+            "status": "received",
+            "data": {
+                "attempt_count": state.attempt_count,
+                "git_patch_present": patch is not None,
+                "configured_test_command": configured_test_command,
+                "sandbox_image": sandbox_config.image,
+            },
+        },
+    )
+
+    if patch is None:
+        state.final_status = "FAIL"
+        state.evaluator_logs = EvaluatorLogs(
+            status="FAIL",
+            exit_code=2,
+            stack_trace="Missing GitPatch before evaluator stage.",
+            evaluator_feedback="Evaluator fail-fast: GitPatch is missing.",
+        )
+        logger.error(
+            "Evaluator fail-fast: missing patch",
+            extra={
+                "request_id": state.request_id,
+                "bug_id": state.bug_id,
+                "stage": "evaluator_output",
+                "status": "failed",
+                "error": "Missing git_patch",
+                "data": {
+                    "exit_code": state.evaluator_logs.exit_code,
+                    "feedback": state.evaluator_logs.evaluator_feedback,
+                },
+            },
+        )
+        return state
+
+    if not _is_patch_contract_valid(patch.patch_content):
+        state.final_status = "FAIL"
+        state.evaluator_logs = EvaluatorLogs(
+            status="FAIL",
+            exit_code=3,
+            stack_trace="Invalid patch format: missing unified diff header.",
+            evaluator_feedback="Evaluator policy: patch_content must start with 'diff --git'.",
+        )
+        logger.warning(
+            "Evaluator contract failure: invalid patch format",
+            extra={
+                "request_id": state.request_id,
+                "bug_id": state.bug_id,
+                "stage": "evaluator_output",
+                "status": "failed",
+                "data": {
+                    "exit_code": state.evaluator_logs.exit_code,
+                    "feedback": state.evaluator_logs.evaluator_feedback,
+                    "patch_header": patch.patch_content.splitlines()[:1],
+                },
+            },
+        )
+        return state
+
+    if patch.test_command_to_run != configured_test_command:
+        state.final_status = "FAIL"
+        state.evaluator_logs = EvaluatorLogs(
+            status="FAIL",
+            exit_code=4,
+            stack_trace="Invalid test command policy violation.",
+            evaluator_feedback=(
+                "Evaluator policy: test_command_to_run mismatch. "
+                f"Expected '{configured_test_command}'."
+            ),
+        )
+        logger.warning(
+            "Evaluator contract failure: test command mismatch",
+            extra={
+                "request_id": state.request_id,
+                "bug_id": state.bug_id,
+                "stage": "evaluator_output",
+                "status": "failed",
+                "data": {
+                    "exit_code": state.evaluator_logs.exit_code,
+                    "expected_test_command": configured_test_command,
+                    "actual_test_command": patch.test_command_to_run,
+                },
+            },
+        )
+        return state
+
+    sandbox_result = await execute_patch_in_sandbox(
+        request_id=state.request_id,
+        bug_id=state.bug_id,
+        repo_full_name=state.repo_full_name,
+        pr_number=state.pr_number,
+        patch_content=patch.patch_content,
+        test_command=patch.test_command_to_run,
+        sandbox=sandbox_config,
+        github_token=token,
+    )
+
+    if sandbox_result.success:
+        state.final_status = "PASS"
+        state.evaluator_logs = None
+        logger.info(
+            "Evaluator output",
+            extra={
+                "request_id": state.request_id,
+                "bug_id": state.bug_id,
+                "stage": "evaluator_output",
+                "status": "passed",
+                "data": {
+                    "attempt_count": state.attempt_count,
+                    "result": "PASS",
+                    "test_command": patch.test_command_to_run,
+                    "exit_code": sandbox_result.exit_code,
+                    "duration_ms": sandbox_result.duration_ms,
+                },
+            },
+        )
+        return state
+
+    state.final_status = "FAIL"
+    combined_trace = "\n".join(
+        chunk for chunk in [sandbox_result.stderr, sandbox_result.stdout] if chunk
+    ) or "Sandbox failed without stdout/stderr output."
+    state.evaluator_logs = EvaluatorLogs(
+        status="FAIL",
+        exit_code=sandbox_result.exit_code,
+        stack_trace=combined_trace,
+        evaluator_feedback=(
+            sandbox_result.error_message
+            or "Sandbox execution failed; inspect stack trace for details."
+        ),
+    )
+    logger.info(
+        "Evaluator output",
+        extra={
+            "request_id": state.request_id,
+            "bug_id": state.bug_id,
+            "stage": "evaluator_output",
+            "status": "failed",
+            "data": {
+                "attempt_count": state.attempt_count,
+                "result": "FAIL",
+                "exit_code": state.evaluator_logs.exit_code,
+                "feedback": state.evaluator_logs.evaluator_feedback,
+                "error_type": sandbox_result.error_type,
+                "duration_ms": sandbox_result.duration_ms,
+            },
+        },
+    )
+    return state
