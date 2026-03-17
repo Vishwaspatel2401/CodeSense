@@ -51,6 +51,7 @@ class WorkflowState(BaseModel):
     target_dossier: TargetDossier | None = None
     git_patch: GitPatch | None = None
     evaluator_logs: EvaluatorLogs | None = None
+    detected_language: str | None = None
 
 
 class WorkflowResult(BaseModel):

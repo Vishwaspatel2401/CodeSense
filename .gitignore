@@ -8,4 +8,5 @@ __pycache__/
 
 # Runtime logs
 logs/
-*.log
+*.logvenv/
+.claude/

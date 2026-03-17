@@ -86,19 +86,18 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
-    if patch.test_command_to_run != configured_test_command:
+    # Test command is now resolved dynamically by stack_detector inside the sandbox.
+    # We only reject if the command is completely empty.
+    if not patch.test_command_to_run or not patch.test_command_to_run.strip():
         state.final_status = "FAIL"
         state.evaluator_logs = EvaluatorLogs(
             status="FAIL",
             exit_code=4,
-            stack_trace="Invalid test command policy violation.",
-            evaluator_feedback=(
-                "Evaluator policy: test_command_to_run mismatch. "
-                f"Expected '{configured_test_command}'."
-            ),
+            stack_trace="Empty test command.",
+            evaluator_feedback="Evaluator policy: test_command_to_run must not be empty.",
         )
         logger.warning(
-            "Evaluator contract failure: test command mismatch",
+            "Evaluator contract failure: empty test command",
             extra={
                 "request_id": state.request_id,
                 "bug_id": state.bug_id,
@@ -106,7 +105,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 "status": "failed",
                 "data": {
                     "exit_code": state.evaluator_logs.exit_code,
-                    "expected_test_command": configured_test_command,
+                    "configured_test_command": configured_test_command,
                     "actual_test_command": patch.test_command_to_run,
                 },
             },

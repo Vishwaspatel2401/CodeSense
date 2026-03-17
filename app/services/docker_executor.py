@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app.config import SandboxConfig
 from app.integrations.github_api import fetch_pr_checkout
+from app.services.stack_detector import detect_stack
 
 logger = logging.getLogger("codesense.docker_executor")
 
@@ -227,6 +228,39 @@ def _execute_sync(
                 error_message="Failed to checkout PR head SHA.",
             )
 
+        # Detect tech stack from cloned repo files
+        detected = detect_stack(workdir)
+        if detected is None:
+            return _result(
+                success=False,
+                exit_code=99,
+                stdout=stdout,
+                stderr=stderr,
+                start=start,
+                error_type="unknown_stack",
+                error_message=(
+                    "Could not detect tech stack. "
+                    "No requirements.txt, setup.py, pyproject.toml, package.json, "
+                    "pom.xml, build.gradle, or go.mod found in repository."
+                ),
+            )
+
+        logger.info(
+            "Stack detected",
+            extra={
+                "request_id": request_id,
+                "bug_id": bug_id,
+                "stage": "sandbox_prepare",
+                "status": "stack_detected",
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "language": detected.language,
+                    "image": detected.image,
+                    "test_command": detected.test_command,
+                },
+            },
+        )
+
         patch_path = workdir / "codesense.patch"
         patch_path.write_text(patch_content, encoding="utf-8")
 
@@ -368,14 +402,16 @@ def _execute_sync(
             },
         )
 
-        setup = sandbox.setup_command.strip() if sandbox.setup_command else ""
-        runner = test_command
-        full_cmd = f"{setup} && {runner}" if setup else runner
+        # Use detected stack image/setup instead of fixed sandbox config
+        effective_image = detected.image
+        effective_setup = detected.setup_command.strip() if detected.setup_command else ""
+        effective_test = detected.test_command
+        full_cmd = f"{effective_setup} && {effective_test}" if effective_setup else effective_test
 
         try:
             client = docker.from_env()
             try:
-                client.images.get(sandbox.image)
+                client.images.get(effective_image)
             except ImageNotFound:
                 logger.info(
                     "Sandbox image missing locally; pulling",
@@ -386,15 +422,15 @@ def _execute_sync(
                         "status": "running",
                         "data": {
                             "repo_full_name": repo_full_name,
-                            "image": sandbox.image,
+                            "image": effective_image,
                         },
                     },
                 )
-                client.images.pull(sandbox.image)
+                client.images.pull(effective_image)
 
             container = client.containers.run(
-                image=sandbox.image,
-                command=["sh", "-lc", full_cmd],
+                image=effective_image,
+                command=["sh", "-c", full_cmd],
                 working_dir="/workspace",
                 volumes={str(workdir): {"bind": "/workspace", "mode": "rw"}},
                 detach=True,
