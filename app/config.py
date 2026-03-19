@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     model_name: str = Field(
         default="openrouter/deepseek/deepseek-coder", alias="MODEL_NAME"
     )
+    max_prompt_pr_diff: int = Field(default=80_000, ge=1000, alias="MAX_PROMPT_PR_DIFF")
+    max_prompt_stack: int = Field(default=8_000, ge=1000, alias="MAX_PROMPT_STACK")
 
     model_config = SettingsConfigDict(
         env_file=".env",

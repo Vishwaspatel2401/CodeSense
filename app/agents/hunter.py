@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
 import logging
+
+from pydantic import ValidationError
 
 from app.config import settings
 from app.graph.state import ContextFile, PrimaryFile, TargetDossier, WorkflowState
 from app.integrations.github_api import fetch_pr_changed_files
+from app.integrations.llm_client import LLMClientError, OpenRouterClient
 
 logger = logging.getLogger("codesense.hunter")
 
@@ -34,6 +38,7 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
         token=token,
     )
     changed_files = fetch_result.files
+    state.pr_diff = None
 
     if not changed_files:
         state.target_dossier = TargetDossier(
@@ -86,6 +91,53 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
         ),
     )
 
+    # PR unified diff comes from the sandbox git checkout in the evaluator; API only lists paths.
+    state.pr_diff = "\n".join(changed_files)
+
+    llm: OpenRouterClient | None = None
+    if settings.openrouter_api_key:
+        llm = OpenRouterClient(
+            model_name=settings.model_name,
+            api_key=settings.openrouter_api_key.get_secret_value(),
+        )
+    if llm is not None:
+        diff_for_prompt = state.pr_diff
+        if len(diff_for_prompt) > settings.max_prompt_pr_diff:
+            diff_for_prompt = diff_for_prompt[: settings.max_prompt_pr_diff - 20] + "\n...<truncated>"
+        try:
+            raw = await llm.complete_text(
+                request_id=state.request_id,
+                bug_id=state.bug_id,
+                system_prompt=(
+                    "Reply with one JSON object only (no markdown). Keys: primary_file "
+                    "{filepath, suspected_lines}, context_files [{filepath, relevance_summary}], "
+                    "risk_level (1-10), hunter_analysis."
+                ),
+                user_prompt=(
+                    f"bug_id: {state.bug_id}\nrepo: {state.repo_full_name}\n"
+                    f"pr_number: {state.pr_number}\nchanged_files: {json.dumps(changed_files)}\n\n"
+                    f"Changed paths (one per line):\n{diff_for_prompt}"
+                ),
+                timeout_seconds=60,
+                max_tokens=2048,
+                temperature=0.1,
+            )
+            start, end = raw.find("{"), raw.rfind("}")
+            if start == -1 or end <= start:
+                raise ValueError("no json")
+            data = json.loads(raw[start : end + 1])
+            data["bug_id"] = state.bug_id
+            state.target_dossier = TargetDossier.model_validate(data)
+        except (LLMClientError, ValueError, json.JSONDecodeError, ValidationError):
+            logger.warning(
+                "Hunter LLM dossier skipped; keeping heuristic dossier",
+                extra={
+                    "request_id": state.request_id,
+                    "bug_id": state.bug_id,
+                    "stage": "hunter_llm",
+                },
+            )
+
     logger.info(
         "Hunter output",
         extra={
@@ -101,6 +153,7 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 "primary_file": state.target_dossier.primary_file.filepath,
                 "context_file_count": len(state.target_dossier.context_files),
                 "risk_level": state.target_dossier.risk_level,
+                "pr_diff_len": len(state.pr_diff or ""),
             },
         },
     )
