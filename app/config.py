@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     log_file: str = Field(default="logs/codesense.log", alias="LOG_FILE")
     trusted_mode: bool = Field(default=True, alias="TRUSTED_MODE")
     github_token: SecretStr | None = Field(default=None, alias="GITHUB_TOKEN")
+    github_app_id: int | None = Field(default=None, alias="GITHUB_APP_ID")
+    github_app_private_key: str | None = Field(default=None, alias="GITHUB_APP_PRIVATE_KEY")
     model_name: str = Field(
         default="openrouter/deepseek/deepseek-coder", alias="MODEL_NAME"
     )

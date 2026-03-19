@@ -8,7 +8,12 @@ from app.graph.state import WorkflowResult, WorkflowState
 
 
 def build_initial_state(
-    *, request_id: str, event_name: str, payload: dict[str, Any], max_attempts: int = 2
+    *,
+    request_id: str,
+    event_name: str,
+    payload: dict[str, Any],
+    max_attempts: int = 2,
+    installation_id: int | None = None,
 ) -> WorkflowState:
     raw_issue = payload.get("issue")
     raw_repository = payload.get("repository")
@@ -28,6 +33,7 @@ def build_initial_state(
         repo_full_name=repo_full_name,
         event_name=event_name,
         max_attempts=max_attempts,
+        installation_id=installation_id,
     )
 
 

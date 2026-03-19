@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 
-from app.config import file_config, settings
+from app.config import file_config
 from app.graph.state import EvaluatorLogs, WorkflowState
+from app.integrations.github_api import resolve_token
 from app.services.docker_executor import execute_patch_in_sandbox
 
 logger = logging.getLogger("codesense.evaluator")
@@ -20,7 +21,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     configured_test_command = file_config.testing.command
     sandbox_config = file_config.sandbox
     patch = state.git_patch
-    token = settings.github_token.get_secret_value() if settings.github_token else None
+    token = await resolve_token(state.installation_id)
 
     logger.info(
         "Evaluator input",

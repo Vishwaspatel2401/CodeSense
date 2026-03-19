@@ -1,0 +1,51 @@
+# ── CodeSense — production compose file ───────────────────────────────────────
+# Used on the GCE VM.  Secrets are injected as env vars by deploy/start.sh
+# which reads them from GCP Secret Manager at deploy time.
+#
+# Key design choice:
+#   /var/run/docker.sock is mounted so CodeSense can spawn *sibling* containers
+#   (one per detected tech stack) on the host Docker daemon — no DinD needed.
+# ──────────────────────────────────────────────────────────────────────────────
+
+version: "3.9"
+
+services:
+  codesense:
+    image: gcr.io/${GCP_PROJECT_ID}/codesense:latest
+    container_name: codesense
+    restart: unless-stopped
+
+    ports:
+      - "8000:8000"
+
+    environment:
+      - ENVIRONMENT=production
+      - LOG_LEVEL=INFO
+      # Injected by deploy/start.sh from GCP Secret Manager — never hardcode here
+      - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - MODEL_NAME=${MODEL_NAME}
+      - GITHUB_APP_ID=${GITHUB_APP_ID}
+      - GITHUB_APP_PRIVATE_KEY=${GITHUB_APP_PRIVATE_KEY}
+
+    volumes:
+      # Docker socket — lets CodeSense spawn sibling test containers on the host
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Persistent log storage (survives container restarts)
+      - codesense_logs:/app/logs
+
+    # Healthcheck — GCE's uptime checks and docker-compose will use this
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  codesense_logs:

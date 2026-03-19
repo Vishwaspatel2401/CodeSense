@@ -3,13 +3,13 @@ from __future__ import annotations
 import logging
 import re
 
-from app.config import settings
 from app.graph.state import WorkflowState
 from app.integrations.github_api import (
     create_branch,
     create_draft_pr,
     fetch_pr_head,
     post_pr_comment,
+    resolve_token,
 )
 
 logger = logging.getLogger("codesense.pr_reporter")
@@ -102,7 +102,7 @@ def _build_report_body(
 
 
 async def report_workflow_result(state: WorkflowState) -> bool:
-    token = settings.github_token.get_secret_value() if settings.github_token else None
+    token = await resolve_token(state.installation_id)
 
     source_branch = "unknown"
     base_branch = "main"

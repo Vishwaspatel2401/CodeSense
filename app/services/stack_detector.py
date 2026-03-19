@@ -10,25 +10,28 @@ class StackConfig:
     image: str
     setup_command: str | None
     test_command: str
+    subdir: str | None = None  # relative subdir if detected outside repo root (e.g. "backend")
 
 
-def detect_stack(workdir: Path) -> StackConfig | None:
+# Subdirectory names to scan when no stack is found at the repo root.
+# Backend dirs are checked first — we test logic, not UI.
+_BACKEND_SUBDIRS = ["backend", "server", "api", "app", "service"]
+_FRONTEND_SUBDIRS = ["frontend", "client", "web", "ui"]
+
+
+def _detect_at(path: Path) -> StackConfig | None:
     """
-    Auto-detect the tech stack of a cloned repository.
-
-    Scans for well-known build/dependency files and returns the appropriate
-    Docker image, setup command, and test command for that stack.
-
-    Returns None if the stack cannot be determined.
+    Detect the tech stack at a single directory level.
+    Returns a StackConfig if a recognised stack is found, else None.
     """
 
     # Python — requirements.txt / setup.py / pyproject.toml
     if (
-        (workdir / "requirements.txt").exists()
-        or (workdir / "setup.py").exists()
-        or (workdir / "pyproject.toml").exists()
+        (path / "requirements.txt").exists()
+        or (path / "setup.py").exists()
+        or (path / "pyproject.toml").exists()
     ):
-        has_requirements = (workdir / "requirements.txt").exists()
+        has_requirements = (path / "requirements.txt").exists()
         setup_cmd = (
             "pip install --no-cache-dir -q -r requirements.txt pytest "
             "2>/dev/null || pip install --no-cache-dir -q pytest"
@@ -39,11 +42,11 @@ def detect_stack(workdir: Path) -> StackConfig | None:
             language="python",
             image="python:3.12-slim",
             setup_command=setup_cmd,
-            test_command="PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider",
+            test_command="PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/workspace pytest -q -p no:cacheprovider",
         )
 
     # Node.js — package.json
-    if (workdir / "package.json").exists():
+    if (path / "package.json").exists():
         return StackConfig(
             language="node",
             image="node:20-slim",
@@ -52,7 +55,7 @@ def detect_stack(workdir: Path) -> StackConfig | None:
         )
 
     # Java (Maven) — pom.xml
-    if (workdir / "pom.xml").exists():
+    if (path / "pom.xml").exists():
         return StackConfig(
             language="java-maven",
             image="maven:3.9-eclipse-temurin-21",
@@ -61,10 +64,7 @@ def detect_stack(workdir: Path) -> StackConfig | None:
         )
 
     # Java (Gradle) — build.gradle / build.gradle.kts
-    if (
-        (workdir / "build.gradle").exists()
-        or (workdir / "build.gradle.kts").exists()
-    ):
+    if (path / "build.gradle").exists() or (path / "build.gradle.kts").exists():
         return StackConfig(
             language="java-gradle",
             image="gradle:8-jdk21-alpine",
@@ -73,7 +73,7 @@ def detect_stack(workdir: Path) -> StackConfig | None:
         )
 
     # Go — go.mod
-    if (workdir / "go.mod").exists():
+    if (path / "go.mod").exists():
         return StackConfig(
             language="go",
             image="golang:1.22-alpine",
@@ -81,5 +81,36 @@ def detect_stack(workdir: Path) -> StackConfig | None:
             test_command="go test ./...",
         )
 
-    # Unknown
     return None
+
+
+
+def detect_all_stacks(workdir: Path) -> list[StackConfig]:
+    """
+    Detect ALL tech stacks present in the repository.
+
+    - Always scans well-known subdirectories for stacks (monorepo support).
+    - If a stack is also found at the repo root, it is included first.
+    - Backend dirs are checked before frontend dirs.
+
+    Returns an empty list if no stack is found anywhere.
+    """
+    from dataclasses import replace
+
+    stacks: list[StackConfig] = []
+
+    # Always check root first
+    root = _detect_at(workdir)
+    if root is not None:
+        stacks.append(root)
+
+    # Always scan subdirs too — handles monorepos that also have a root stack
+    root_language = root.language if root is not None else None
+    for subdir_name in _BACKEND_SUBDIRS + _FRONTEND_SUBDIRS:
+        subdir = workdir / subdir_name
+        if subdir.is_dir():
+            cfg = _detect_at(subdir)
+            if cfg is not None and cfg.language != root_language:
+                stacks.append(replace(cfg, subdir=subdir_name))
+
+    return stacks

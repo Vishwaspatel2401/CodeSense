@@ -3,11 +3,86 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from urllib import error, request
 
 
 logger = logging.getLogger("codesense.github_api")
+
+
+async def get_installation_token(installation_id: int) -> str | None:
+    """
+    Exchange a GitHub App installation ID for a temporary access token.
+    Signs a JWT with the App private key, then calls
+    POST /app/installations/{id}/access_tokens.
+    Returns the token string, or None if App credentials not configured.
+    """
+    from app.config import settings
+
+    if not settings.github_app_id or not settings.github_app_private_key:
+        return None
+
+    try:
+        import jwt
+    except ImportError:
+        logger.error("PyJWT not installed — cannot generate GitHub App token")
+        return None
+
+    now = int(time.time())
+    payload = {"iat": now - 60, "exp": now + 600, "iss": settings.github_app_id}
+    app_jwt = jwt.encode(payload, settings.github_app_private_key, algorithm="RS256")
+
+    def _exchange() -> str | None:
+        req = request.Request(
+            f"https://api.github.com/app/installations/{installation_id}/access_tokens",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {app_jwt}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "codesense-poc",
+            },
+        )
+        with request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("token")
+
+    try:
+        token = await asyncio.to_thread(_exchange)
+        logger.info(
+            "GitHub App installation token obtained",
+            extra={
+                "stage": "github_app_token",
+                "status": "ok",
+                "data": {"installation_id": installation_id},
+            },
+        )
+        return token
+    except Exception as exc:
+        logger.warning(
+            "GitHub App installation token exchange failed",
+            extra={
+                "stage": "github_app_token",
+                "status": "failed",
+                "data": {"installation_id": installation_id, "error": str(exc)},
+            },
+        )
+        return None
+
+
+async def resolve_token(installation_id: int | None) -> str | None:
+    """
+    Returns the best available GitHub token:
+    1. If installation_id provided + App credentials configured → installation token
+    2. Otherwise → fall back to PAT from settings.github_token
+    """
+    if installation_id is not None:
+        token = await get_installation_token(installation_id)
+        if token:
+            return token
+    from app.config import settings
+    return settings.github_token.get_secret_value() if settings.github_token else None
 
 
 @dataclass(slots=True)

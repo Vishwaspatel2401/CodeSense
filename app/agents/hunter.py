@@ -2,15 +2,14 @@ from __future__ import annotations
 
 import logging
 
-from app.config import settings
 from app.graph.state import ContextFile, PrimaryFile, TargetDossier, WorkflowState
-from app.integrations.github_api import fetch_pr_changed_files
+from app.integrations.github_api import fetch_pr_changed_files, resolve_token
 
 logger = logging.getLogger("codesense.hunter")
 
 
 async def run_hunter(state: WorkflowState) -> WorkflowState:
-    token = settings.github_token.get_secret_value() if settings.github_token else None
+    token = await resolve_token(state.installation_id)
 
     logger.info(
         "Hunter input",

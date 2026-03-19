@@ -94,6 +94,7 @@ async def github_webhook(
         event_name=x_github_event or "unknown",
         payload=payload,
         received_at=datetime.now(UTC),
+        installation_id=parse_result.installation_id,
     )
     await request.app.state.job_queue.enqueue(job)
 

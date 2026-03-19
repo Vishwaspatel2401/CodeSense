@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app.config import SandboxConfig
 from app.integrations.github_api import fetch_pr_checkout
-from app.services.stack_detector import detect_stack
+from app.services.stack_detector import StackConfig, detect_all_stacks
 
 logger = logging.getLogger("codesense.docker_executor")
 
@@ -100,6 +100,157 @@ def _result(
     )
 
 
+def _run_container_for_stack(
+    detected: StackConfig,
+    workdir: Path,
+    sandbox: SandboxConfig,
+    request_id: str,
+    bug_id: str,
+    repo_full_name: str,
+) -> SandboxExecutionResult:
+    """
+    Spin up one Docker container for a single detected stack and return its
+    SandboxExecutionResult.  Thread-safe — uses only local variables.
+    Cleanup (remove container, close client) is handled before returning.
+    """
+    import docker  # type: ignore
+    from docker.errors import APIError, ContainerError, DockerException, ImageNotFound  # type: ignore
+
+    label = f"{detected.language}{'/' + detected.subdir if detected.subdir else ''}"
+    effective_workdir = (
+        f"/workspace/{detected.subdir}" if detected.subdir else "/workspace"
+    )
+    effective_setup = (detected.setup_command or "").strip()
+    full_cmd = (
+        f"{effective_setup} && {detected.test_command}"
+        if effective_setup
+        else detected.test_command
+    )
+
+    container = None
+    client = None
+    start = time.perf_counter()
+
+    try:
+        client = docker.from_env()
+        try:
+            client.images.get(detected.image)
+        except ImageNotFound:
+            logger.info(
+                "Sandbox image missing locally; pulling",
+                extra={
+                    "request_id": request_id,
+                    "bug_id": bug_id,
+                    "stage": "sandbox_prepare",
+                    "status": "running",
+                    "data": {
+                        "repo_full_name": repo_full_name,
+                        "image": detected.image,
+                        "stack": label,
+                    },
+                },
+            )
+            client.images.pull(detected.image)
+
+        container = client.containers.run(
+            image=detected.image,
+            command=["sh", "-c", full_cmd],
+            working_dir=effective_workdir,
+            volumes={str(workdir): {"bind": "/workspace", "mode": "rw"}},
+            detach=True,
+            stderr=True,
+            stdout=True,
+            network_disabled=not sandbox.network_enabled,
+            mem_limit=f"{sandbox.memory_limit_mb}m",
+            nano_cpus=int(sandbox.cpu_limit * 1_000_000_000),
+        )
+
+        result = container.wait(timeout=sandbox.timeout_seconds)
+        status_code = int(result.get("StatusCode", 1))
+        logs = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+
+        return SandboxExecutionResult(
+            success=status_code == 0,
+            exit_code=status_code,
+            stdout=_truncate(logs),
+            stderr="",
+            duration_ms=round((time.perf_counter() - start) * 1000, 2),
+            error_type=None if status_code == 0 else "test_command_failed",
+            error_message=(
+                None if status_code == 0
+                else f"[{label}] Sandbox test command exited non-zero."
+            ),
+            error_classification=None if status_code == 0 else "runtime",
+        )
+
+    except ContainerError as exc:
+        raw_stderr = exc.stderr
+        if isinstance(raw_stderr, bytes):
+            logs = raw_stderr.decode("utf-8", errors="replace")
+        elif isinstance(raw_stderr, str):
+            logs = raw_stderr
+        else:
+            logs = ""
+        return SandboxExecutionResult(
+            success=False,
+            exit_code=int(exc.exit_status),
+            stdout="",
+            stderr=_truncate(logs),
+            duration_ms=round((time.perf_counter() - start) * 1000, 2),
+            error_type="container_error",
+            error_message=f"[{label}] Container command failed.",
+            error_classification="runtime",
+        )
+
+    except (DockerException, APIError) as exc:
+        return SandboxExecutionResult(
+            success=False,
+            exit_code=98,
+            stdout="",
+            stderr=str(exc),
+            duration_ms=round((time.perf_counter() - start) * 1000, 2),
+            error_type="docker_error",
+            error_message=f"[{label}] Docker execution failed: {exc}",
+            error_classification="infrastructure",
+        )
+
+    finally:
+        cleanup_start = time.perf_counter()
+        cleanup_status = "success"
+        cleanup_error: str | None = None
+
+        if sandbox.cleanup_after_run and container is not None:
+            try:
+                container.remove(force=True)
+            except Exception as exc:
+                cleanup_status = "failed"
+                cleanup_error = str(exc)
+        if client is not None:
+            try:
+                client.close()
+            except Exception as exc:
+                cleanup_status = "failed"
+                cleanup_error = cleanup_error or str(exc)
+
+        logger.info(
+            "Sandbox cleanup finished",
+            extra={
+                "request_id": request_id,
+                "bug_id": bug_id,
+                "stage": "sandbox_cleanup",
+                "status": cleanup_status,
+                "duration_ms": round((time.perf_counter() - cleanup_start) * 1000, 2),
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "stack": label,
+                    "cleanup_after_run": sandbox.cleanup_after_run,
+                    "error_classification": "infrastructure" if cleanup_error else None,
+                    "error_message": cleanup_error,
+                },
+            },
+        )
+
+
 def _execute_sync(
     *,
     request_id: str,
@@ -115,11 +266,9 @@ def _execute_sync(
 ) -> SandboxExecutionResult:
     start = time.perf_counter()
     patch_apply_start = 0.0
-    cleanup_start = 0.0
 
     try:
         import docker  # type: ignore
-        from docker.errors import APIError, ContainerError, DockerException, ImageNotFound  # type: ignore
     except Exception as exc:  # pragma: no cover - environment dependency
         return _result(
             success=False,
@@ -131,8 +280,6 @@ def _execute_sync(
             error_message=f"Docker SDK unavailable: {exc}",
         )
 
-    client = None
-    container = None
     stdout = ""
     stderr = ""
 
@@ -228,9 +375,9 @@ def _execute_sync(
                 error_message="Failed to checkout PR head SHA.",
             )
 
-        # Detect tech stack from cloned repo files
-        detected = detect_stack(workdir)
-        if detected is None:
+        # ── Stack detection ───────────────────────────────────────────────────
+        stacks = detect_all_stacks(workdir)
+        if not stacks:
             return _result(
                 success=False,
                 exit_code=99,
@@ -246,17 +393,17 @@ def _execute_sync(
             )
 
         logger.info(
-            "Stack detected",
+            "Stacks detected",
             extra={
                 "request_id": request_id,
                 "bug_id": bug_id,
                 "stage": "sandbox_prepare",
-                "status": "stack_detected",
+                "status": "stacks_detected",
                 "data": {
                     "repo_full_name": repo_full_name,
-                    "language": detected.language,
-                    "image": detected.image,
-                    "test_command": detected.test_command,
+                    "count": len(stacks),
+                    "languages": [s.language for s in stacks],
+                    "subdirs": [s.subdir or "root" for s in stacks],
                 },
             },
         )
@@ -402,132 +549,55 @@ def _execute_sync(
             },
         )
 
-        # Use detected stack image/setup instead of fixed sandbox config
-        effective_image = detected.image
-        effective_setup = detected.setup_command.strip() if detected.setup_command else ""
-        effective_test = detected.test_command
-        full_cmd = f"{effective_setup} && {effective_test}" if effective_setup else effective_test
+        # ── Run one container per stack, in parallel ──────────────────────────
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        try:
-            client = docker.from_env()
-            try:
-                client.images.get(effective_image)
-            except ImageNotFound:
-                logger.info(
-                    "Sandbox image missing locally; pulling",
-                    extra={
-                        "request_id": request_id,
-                        "bug_id": bug_id,
-                        "stage": "sandbox_prepare",
-                        "status": "running",
-                        "data": {
-                            "repo_full_name": repo_full_name,
-                            "image": effective_image,
-                        },
-                    },
-                )
-                client.images.pull(effective_image)
+        with ThreadPoolExecutor(max_workers=len(stacks)) as pool:
+            future_to_stack = {
+                pool.submit(
+                    _run_container_for_stack,
+                    stack,
+                    workdir,
+                    sandbox,
+                    request_id,
+                    bug_id,
+                    repo_full_name,
+                ): stack
+                for stack in stacks
+            }
+            per_stack_results: dict[str, SandboxExecutionResult] = {}
+            for future in as_completed(future_to_stack):
+                stack = future_to_stack[future]
+                label = f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
+                per_stack_results[label] = future.result()
 
-            container = client.containers.run(
-                image=effective_image,
-                command=["sh", "-c", full_cmd],
-                working_dir="/workspace",
-                volumes={str(workdir): {"bind": "/workspace", "mode": "rw"}},
-                detach=True,
-                stderr=True,
-                stdout=True,
-                network_disabled=not sandbox.network_enabled,
-                mem_limit=f"{sandbox.memory_limit_mb}m",
-                nano_cpus=int(sandbox.cpu_limit * 1_000_000_000),
+        # ── Aggregate ─────────────────────────────────────────────────────────
+        overall_success = all(r.success for r in per_stack_results.values())
+
+        combined_stdout = stdout  # include git clone / patch output
+        for label, r in per_stack_results.items():
+            combined_stdout += (
+                f"\n{'=' * 60}\n=== {label} ===\n{'=' * 60}\n{r.stdout}"
             )
 
-            result = container.wait(timeout=sandbox.timeout_seconds)
-            status_code = int(result.get("StatusCode", 1))
-            logs = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
-            stdout += logs
+        failing = {lbl: r for lbl, r in per_stack_results.items() if not r.success}
+        first_fail = next(iter(failing.values()), None)
 
-            return _result(
-                success=status_code == 0,
-                exit_code=status_code,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type=None if status_code == 0 else "test_command_failed",
-                error_message=None if status_code == 0 else "Sandbox test command exited non-zero.",
-            )
-        except ContainerError as exc:
-            raw_stderr = exc.stderr
-            if isinstance(raw_stderr, bytes):
-                logs = raw_stderr.decode("utf-8", errors="replace")
-            elif isinstance(raw_stderr, str):
-                logs = raw_stderr
-            else:
-                logs = ""
-            stderr += logs
-            return _result(
-                success=False,
-                exit_code=int(exc.exit_status),
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="container_error",
-                error_message="Container command failed.",
-            )
-        except subprocess.TimeoutExpired:
-            return _result(
-                success=False,
-                exit_code=97,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="timeout",
-                error_message="Sandbox execution timed out.",
-            )
-        except (DockerException, APIError) as exc:
-            return _result(
-                success=False,
-                exit_code=98,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="docker_error",
-                error_message=f"Docker execution failed: {exc}",
-            )
-        finally:
-            cleanup_start = time.perf_counter()
-            cleanup_status = "success"
-            cleanup_error: str | None = None
-
-            if sandbox.cleanup_after_run and container is not None:
-                try:
-                    container.remove(force=True)
-                except Exception as exc:
-                    cleanup_status = "failed"
-                    cleanup_error = str(exc)
-            if client is not None:
-                try:
-                    client.close()
-                except Exception as exc:
-                    cleanup_status = "failed"
-                    cleanup_error = cleanup_error or str(exc)
-
-            logger.info(
-                "Sandbox cleanup finished",
-                extra={
-                    "request_id": request_id,
-                    "bug_id": bug_id,
-                    "stage": "sandbox_cleanup",
-                    "status": cleanup_status,
-                    "duration_ms": round((time.perf_counter() - cleanup_start) * 1000, 2),
-                    "data": {
-                        "repo_full_name": repo_full_name,
-                        "pr_number": pr_number,
-                        "cleanup_after_run": sandbox.cleanup_after_run,
-                        "error_classification": "infrastructure" if cleanup_error else None,
-                        "error_message": cleanup_error,
-                    },
-                },
-            )
+        return _result(
+            success=overall_success,
+            exit_code=0 if overall_success else (first_fail.exit_code if first_fail else -1),
+            stdout=combined_stdout,
+            stderr=stderr,
+            start=start,
+            error_type=(
+                None if overall_success
+                else (first_fail.error_type if first_fail else "test_command_failed")
+            ),
+            error_message=(
+                None if overall_success
+                else f"Failed stacks: {', '.join(failing.keys())}"
+            ),
+        )
 
 
 async def execute_patch_in_sandbox(

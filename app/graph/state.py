@@ -48,10 +48,11 @@ class WorkflowState(BaseModel):
     final_status: Literal["PENDING", "PASS", "FAIL"] = "PENDING"
     stage_timings: dict[str, float] = Field(default_factory=dict)
 
+    installation_id: int | None = None
+
     target_dossier: TargetDossier | None = None
     git_patch: GitPatch | None = None
     evaluator_logs: EvaluatorLogs | None = None
-    detected_language: str | None = None
 
 
 class WorkflowResult(BaseModel):

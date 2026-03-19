@@ -27,6 +27,7 @@ class WebhookParseResult(BaseModel):
     accepted: bool
     reason: str
     payload: IssueCommentPayload | None = None
+    installation_id: int | None = None
 
 
 def parse_codesense_webhook(
@@ -58,4 +59,16 @@ def parse_codesense_webhook(
             reason="Ignored: not a PR comment with @CodeSense",
         )
 
-    return WebhookParseResult(accepted=True, reason="Accepted", payload=parsed)
+    raw_installation = payload.get("installation")
+    installation_id: int | None = (
+        raw_installation.get("id")
+        if isinstance(raw_installation, dict)
+        else None
+    )
+
+    return WebhookParseResult(
+        accepted=True,
+        reason="Accepted",
+        payload=parsed,
+        installation_id=installation_id,
+    )
