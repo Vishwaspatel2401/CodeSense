@@ -9,6 +9,9 @@ from litellm import acompletion
 
 logger = logging.getLogger("codesense.llm")
 
+# Minimum delay before each LLM request to avoid bursting OpenRouter (Hunter -> Coder -> Evaluator).
+MIN_DELAY_BEFORE_LLM_SECONDS = 5.0
+
 
 class LLMClientError(RuntimeError):
     def __init__(self, error_type: str, message: str) -> None:
@@ -34,6 +37,8 @@ class OpenRouterClient:
             return "auth"
         if "context" in text and "length" in text:
             return "context_length"
+        if "404" in text or "not found" in text or "no endpoints" in text:
+            return "not_found"
         return "provider_error"
 
     async def complete_text(
@@ -51,15 +56,24 @@ class OpenRouterClient:
         if not self.api_key:
             raise LLMClientError("missing_api_key", "OpenRouter API key is not configured.")
 
+        await asyncio.sleep(MIN_DELAY_BEFORE_LLM_SECONDS)
+
         attempts = max(1, max_retries + 1)
         last_error: LLMClientError | None = None
+
+        # LiteLLM needs provider in the model id for OpenRouter routing
+        model_for_litellm = (
+            self.model_name
+            if self.model_name.startswith("openrouter/")
+            else f"openrouter/{self.model_name}"
+        )
 
         for attempt in range(1, attempts + 1):
             start = time.perf_counter()
             try:
                 response = await asyncio.wait_for(
                     acompletion(
-                        model=self.model_name,
+                        model=model_for_litellm,
                         api_key=self.api_key,
                         base_url="https://openrouter.ai/api/v1",
                         messages=[
@@ -127,6 +141,9 @@ class OpenRouterClient:
             )
 
             if retrying:
-                await asyncio.sleep(0.5 * attempt)
+                delay = 4.0 * attempt if error_type == "rate_limit" else 2.0 * attempt
+                if error_type == "not_found":
+                    delay = 0.5  # bad model id; quick fail on retry
+                await asyncio.sleep(delay)
 
         raise last_error or LLMClientError("provider_error", "OpenRouter request failed.")
