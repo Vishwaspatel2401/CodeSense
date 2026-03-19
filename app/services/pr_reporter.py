@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -117,7 +118,12 @@ async def report_workflow_result(state: WorkflowState) -> bool:
         source_branch = pr_head.head_ref
         if pr_head.base_ref:
             base_branch = pr_head.base_ref
-        base_name = f"codesense/pr-{state.pr_number}/{_sanitize_branch_component(source_branch)}"
+        # Include request_id so each run gets a unique ref (avoids 422 from stale branch names).
+        short_id = re.sub(r"[^A-Za-z0-9]", "", state.request_id)[:8] or "run"
+        base_name = (
+            f"codesense/pr-{state.pr_number}/{short_id}-"
+            f"{_sanitize_branch_component(source_branch)}"
+        )
 
         created_name = base_name
         create_result = await create_branch(
@@ -127,9 +133,10 @@ async def report_workflow_result(state: WorkflowState) -> bool:
             token=token,
         )
 
-        # Retry with deterministic suffix if branch already exists.
+        # Rare collision: wait for GitHub consistency, then try suffixed names.
         if not create_result.created and create_result.error_type == "branch_exists_or_invalid_ref":
-            for idx in range(2, 6):
+            for idx in range(2, 5):
+                await asyncio.sleep(0.75 * idx)
                 candidate = f"{base_name}-{idx}"
                 create_result = await create_branch(
                     repo_full_name=state.repo_full_name,

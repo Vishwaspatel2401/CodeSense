@@ -5,6 +5,7 @@ import logging
 from app.config import file_config
 from app.graph.state import EvaluatorLogs, WorkflowState
 from app.integrations.github_api import resolve_token
+from app.integrations.llm_client import LLMClientError, OpenRouterClient
 from app.services.docker_executor import execute_patch_in_sandbox
 
 logger = logging.getLogger("codesense.evaluator")
@@ -149,14 +150,50 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     combined_trace = "\n".join(
         chunk for chunk in [sandbox_result.stderr, sandbox_result.stdout] if chunk
     ) or "Sandbox failed without stdout/stderr output."
+    feedback = (
+        sandbox_result.error_message
+        or "Sandbox execution failed; inspect stack trace for details."
+    )
+
+    llm_summary: str | None = None
+    llm: OpenRouterClient | None = None
+    if settings.openrouter_api_key:
+        llm = OpenRouterClient(
+            model_name=settings.model_name,
+            api_key=settings.openrouter_api_key.get_secret_value(),
+        )
+    trace_for_llm = combined_trace
+    if len(trace_for_llm) > settings.max_prompt_stack:
+        trace_for_llm = trace_for_llm[: settings.max_prompt_stack - 15] + "\n...<truncated>"
+    if llm is not None:
+        try:
+            llm_summary = await llm.complete_text(
+                request_id=state.request_id,
+                bug_id=state.bug_id,
+                system_prompt=(
+                    "Summarize this test failure for a coding agent revising a patch. "
+                    "Be concise; do not invent paths or line numbers not in the log."
+                ),
+                user_prompt=(
+                    f"exit_code={sandbox_result.exit_code} test_command={patch.test_command_to_run} "
+                    f"error_type={sandbox_result.error_type}\n\n{trace_for_llm}"
+                ),
+                timeout_seconds=60,
+                max_tokens=1500,
+                temperature=0.1,
+            )
+        except LLMClientError:
+            logger.warning(
+                "Evaluator LLM summary failed",
+                extra={"request_id": state.request_id, "bug_id": state.bug_id},
+            )
+
     state.evaluator_logs = EvaluatorLogs(
         status="FAIL",
         exit_code=sandbox_result.exit_code,
         stack_trace=combined_trace,
-        evaluator_feedback=(
-            sandbox_result.error_message
-            or "Sandbox execution failed; inspect stack trace for details."
-        ),
+        evaluator_feedback=feedback,
+        llm_summary_for_coder=llm_summary,
     )
     logger.info(
         "Evaluator output",

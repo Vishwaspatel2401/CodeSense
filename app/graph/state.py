@@ -34,6 +34,7 @@ class EvaluatorLogs(BaseModel):
     exit_code: int
     stack_trace: str
     evaluator_feedback: str
+    llm_summary_for_coder: str | None = None
 
 
 class WorkflowState(BaseModel):
@@ -51,6 +52,7 @@ class WorkflowState(BaseModel):
     installation_id: int | None = None
 
     target_dossier: TargetDossier | None = None
+    pr_diff: str | None = None
     git_patch: GitPatch | None = None
     evaluator_logs: EvaluatorLogs | None = None
 
