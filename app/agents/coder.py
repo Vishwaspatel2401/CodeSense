@@ -130,7 +130,7 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
     state.git_patch = GitPatch(
         target_branch=f"codesense/pr-{state.pr_number}/{state.request_id[:8]}",
         patch_content=patch_content,
-        test_command_to_run=configured_test_command,
+        test_command_to_run="auto",  # stack_detector resolves the actual command at runtime
     )
 
     logger.info(

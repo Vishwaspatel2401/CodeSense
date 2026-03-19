@@ -17,6 +17,7 @@ class WebhookJob:
     event_name: str
     payload: dict[str, Any]
     received_at: datetime
+    installation_id: int | None = None
 
 
 class InMemoryJobQueue:
@@ -66,6 +67,7 @@ class InMemoryJobQueue:
                     request_id=job.request_id,
                     event_name=job.event_name,
                     payload=job.payload,
+                    installation_id=job.installation_id,
                 )
                 result = await run_workflow(initial_state)
                 report_posted = await report_workflow_result(result.state)

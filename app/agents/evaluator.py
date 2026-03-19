@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 
-from app.config import file_config, settings
+from app.config import file_config
 from app.graph.state import EvaluatorLogs, WorkflowState
+from app.integrations.github_api import resolve_token
 from app.integrations.llm_client import LLMClientError, OpenRouterClient
 from app.services.docker_executor import execute_patch_in_sandbox
 
@@ -21,7 +22,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     configured_test_command = file_config.testing.command
     sandbox_config = file_config.sandbox
     patch = state.git_patch
-    token = settings.github_token.get_secret_value() if settings.github_token else None
+    token = await resolve_token(state.installation_id)
 
     logger.info(
         "Evaluator input",
@@ -87,19 +88,18 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
-    if patch.test_command_to_run != configured_test_command:
+    # Test command is now resolved dynamically by stack_detector inside the sandbox.
+    # We only reject if the command is completely empty.
+    if not patch.test_command_to_run or not patch.test_command_to_run.strip():
         state.final_status = "FAIL"
         state.evaluator_logs = EvaluatorLogs(
             status="FAIL",
             exit_code=4,
-            stack_trace="Invalid test command policy violation.",
-            evaluator_feedback=(
-                "Evaluator policy: test_command_to_run mismatch. "
-                f"Expected '{configured_test_command}'."
-            ),
+            stack_trace="Empty test command.",
+            evaluator_feedback="Evaluator policy: test_command_to_run must not be empty.",
         )
         logger.warning(
-            "Evaluator contract failure: test command mismatch",
+            "Evaluator contract failure: empty test command",
             extra={
                 "request_id": state.request_id,
                 "bug_id": state.bug_id,
@@ -107,7 +107,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 "status": "failed",
                 "data": {
                     "exit_code": state.evaluator_logs.exit_code,
-                    "expected_test_command": configured_test_command,
+                    "configured_test_command": configured_test_command,
                     "actual_test_command": patch.test_command_to_run,
                 },
             },

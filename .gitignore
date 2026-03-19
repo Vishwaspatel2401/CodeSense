@@ -1,11 +1,41 @@
 .venv/
+venv/
 .env
 
 # Python cache and bytecode
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
 
 # Runtime logs
 logs/
 *.log
+
+# Secrets — never commit private keys
+*.pem
+*.p12
+*.key
+
+# Large downloaded binaries
+*.tar.gz
+*.zip
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+
+# Claude internal
+.claude/
+
+# Tests
+tests/
+
+# Docker
+docker-compose.override.yml
