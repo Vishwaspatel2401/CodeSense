@@ -39,3 +39,15 @@ tests/
 
 # Docker
 docker-compose.override.yml
+
+# Runtime job store (generated at runtime, not source code)
+assets/
+
+# Frontend build artifacts and dependencies
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Scripts (may contain API keys / smoke tests)
+scripts/
