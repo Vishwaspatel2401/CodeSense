@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
+from app.agent_io_log import log_agent_io
 from app.config import SandboxConfig, file_config, settings
 from app.events import record_event
 from app.graph.state import EvaluatorLogs, GitPatch, WorkflowState
@@ -244,6 +245,22 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
             },
         },
     )
+    log_agent_io(
+        agent="evaluator",
+        direction="input",
+        request_id=state.request_id,
+        bug_id=state.bug_id,
+        payload={
+            "attempt_count": state.attempt_count,
+            "configured_test_command": configured_test_command,
+            "sandbox_image": sandbox_config.image,
+            "timeout_seconds": sandbox_config.timeout_seconds,
+            "network_enabled": sandbox_config.network_enabled,
+            "git_patch_present": patch is not None,
+            "patch_preview": (patch.patch_content[:4000] if patch else None),
+            "test_command_to_run": (patch.test_command_to_run if patch else None),
+        },
+    )
 
     await record_event(
         state.request_id,
@@ -410,6 +427,22 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 },
             },
         )
+        log_agent_io(
+            agent="evaluator",
+            direction="output",
+            request_id=state.request_id,
+            bug_id=state.bug_id,
+            payload={
+                "status": "passed",
+                "attempt_count": state.attempt_count,
+                "result": "PASS",
+                "exit_code": sandbox_result.exit_code,
+                "duration_ms": sandbox_result.duration_ms,
+                "test_command": patch.test_command_to_run,
+                "stdout": sandbox_result.stdout or "",
+                "stderr": sandbox_result.stderr or "",
+            },
+        )
         return state
 
     state.final_status = "FAIL"
@@ -493,6 +526,27 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 "error_type": sandbox_result.error_type,
                 "duration_ms": sandbox_result.duration_ms,
             },
+        },
+    )
+    log_agent_io(
+        agent="evaluator",
+        direction="output",
+        request_id=state.request_id,
+        bug_id=state.bug_id,
+        payload={
+            "status": "failed",
+            "attempt_count": state.attempt_count,
+            "result": "FAIL",
+            "exit_code": sandbox_result.exit_code,
+            "duration_ms": sandbox_result.duration_ms,
+            "error_type": sandbox_result.error_type,
+            "error_classification": sandbox_result.error_classification,
+            "feedback": feedback,
+            "failed_step_id": sandbox_result.failed_step_id,
+            "stdout": sandbox_result.stdout or "",
+            "stderr": sandbox_result.stderr or "",
+            "llm_summary_for_coder": state.evaluator_logs.llm_summary_for_coder,
+            "evaluator_instructions_for_coder": state.evaluator_logs.evaluator_instructions_for_coder,
         },
     )
     return state

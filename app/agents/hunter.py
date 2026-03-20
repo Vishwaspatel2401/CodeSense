@@ -5,6 +5,7 @@ import logging
 
 from pydantic import ValidationError
 
+from app.agent_io_log import log_agent_io
 from app.config import settings
 from app.events import record_event
 
@@ -64,6 +65,19 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             },
         },
     )
+    log_agent_io(
+        agent="hunter",
+        direction="input",
+        request_id=state.request_id,
+        bug_id=state.bug_id,
+        payload={
+            "repo_full_name": state.repo_full_name,
+            "pr_number": state.pr_number,
+            "event_name": state.event_name,
+            "token_configured": bool(token),
+            "attempt_count": state.attempt_count,
+        },
+    )
 
     fetch_result = await fetch_pr_changed_files(
         repo_full_name=state.repo_full_name,
@@ -109,6 +123,22 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                     "context_file_count": len(state.target_dossier.context_files),
                     "risk_level": state.target_dossier.risk_level,
                 },
+            },
+        )
+        log_agent_io(
+            agent="hunter",
+            direction="output",
+            request_id=state.request_id,
+            bug_id=state.bug_id,
+            payload={
+                "status": "completed",
+                "changed_files": [],
+                "primary_file": state.target_dossier.primary_file.filepath,
+                "context_files": [],
+                "risk_level": state.target_dossier.risk_level,
+                "hunter_analysis": state.target_dossier.hunter_analysis,
+                "github_api_error_type": fetch_result.error_type,
+                "github_api_error_message": fetch_result.error_message,
             },
         )
         await record_event(
@@ -262,6 +292,24 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 "risk_level": state.target_dossier.risk_level,
                 "pr_diff_len": len(state.pr_diff or ""),
             },
+        },
+    )
+    log_agent_io(
+        agent="hunter",
+        direction="output",
+        request_id=state.request_id,
+        bug_id=state.bug_id,
+        payload={
+            "status": "completed",
+            "changed_files": changed_files,
+            "primary_file": state.target_dossier.primary_file.filepath,
+            "context_files": [c.filepath for c in state.target_dossier.context_files],
+            "risk_level": state.target_dossier.risk_level,
+            "hunter_analysis": state.target_dossier.hunter_analysis,
+            "pr_head_sha": state.pr_head_sha,
+            "pr_diff_excerpt": (state.pr_diff or "")[:4000],
+            "github_api_error_type": fetch_result.error_type,
+            "github_api_error_message": fetch_result.error_message,
         },
     )
     await record_event(

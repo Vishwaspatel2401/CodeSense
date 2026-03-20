@@ -5,6 +5,7 @@ import json
 import logging
 import re
 
+from app.agent_io_log import log_agent_io
 from app.config import file_config, settings
 from app.events import record_event
 from app.graph.state import GitPatch, WorkflowState
@@ -710,6 +711,27 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
             },
         },
     )
+    log_agent_io(
+        agent="coder",
+        direction="input",
+        request_id=state.request_id,
+        bug_id=state.bug_id,
+        payload={
+            "attempt_count": state.attempt_count,
+            "primary_file": primary_file,
+            "configured_test_command": configured_test_command,
+            "has_pr_head_bundle": bool(state.pr_head_file_bundle),
+            "has_pr_diff": bool(state.pr_diff),
+            "evaluator_feedback": (
+                state.evaluator_logs.evaluator_feedback if state.evaluator_logs else None
+            ),
+            "evaluator_instructions": (
+                state.evaluator_logs.evaluator_instructions_for_coder
+                if state.evaluator_logs
+                else None
+            ),
+        },
+    )
 
     llm: OpenRouterClient | None = None
     if settings.openrouter_api_key:
@@ -838,6 +860,19 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
                 "patch_header": state.git_patch.patch_content.splitlines()[:3],
                 "test_command_to_run": state.git_patch.test_command_to_run,
             },
+        },
+    )
+    log_agent_io(
+        agent="coder",
+        direction="output",
+        request_id=state.request_id,
+        bug_id=state.bug_id,
+        payload={
+            "status": "completed",
+            "target_branch": state.git_patch.target_branch,
+            "test_command_to_run": state.git_patch.test_command_to_run,
+            "patch_line_count": len(state.git_patch.patch_content.splitlines()),
+            "patch_content": state.git_patch.patch_content,
         },
     )
 

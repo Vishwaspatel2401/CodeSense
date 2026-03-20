@@ -52,6 +52,9 @@ class Settings(BaseSettings):
         alias="STREAM_LOG_MAX_CHARS",
         description="Max characters of sandbox stdout/stderr kept for API/SSE (raised for full UI logs).",
     )
+    agent_io_log_enabled: bool = Field(default=False, alias="AGENT_IO_LOG_ENABLED")
+    agent_io_log_file: str = Field(default="logs/agent_io.log", alias="AGENT_IO_LOG_FILE")
+    agent_io_log_max_chars: int = Field(default=12000, ge=1000, alias="AGENT_IO_LOG_MAX_CHARS")
 
     model_config = SettingsConfigDict(
         env_file=".env",
