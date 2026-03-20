@@ -252,6 +252,58 @@ def _rewrite_dev_null_section_using_bundle(
     return [f"diff --git a/{path} b/{path}"] + body
 
 
+def _repair_missing_file_headers(lines: list[str]) -> list[str]:
+    """Inject missing --- a/ and +++ b/ lines after diff --git when LLM omits them.
+    Also synthesizes a @@ hunk header when diff body lines appear before the first @@.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.startswith("diff --git "):
+            out.append(line)
+            i += 1
+            continue
+        m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+        out.append(line)
+        i += 1
+        # Collect mode/index lines
+        while i < len(lines) and lines[i].startswith(
+            ("new file mode ", "deleted file mode ", "old mode ", "new mode ",
+             "similarity index ", "rename from ", "rename to ", "index ")
+        ):
+            out.append(lines[i])
+            i += 1
+        # Check if --- / +++ are present
+        has_minus = i < len(lines) and lines[i].startswith("--- ")
+        if not has_minus and m and i < len(lines) and lines[i].startswith("@@"):
+            path = m.group(1)
+            out.append(f"--- a/{path}")
+            out.append(f"+++ b/{path}")
+        # After +++ line, check for orphaned body lines before first @@
+        elif has_minus and m:
+            # Emit the --- line
+            out.append(lines[i]); i += 1
+            # Emit the +++ line if present
+            if i < len(lines) and lines[i].startswith("+++ "):
+                out.append(lines[i]); i += 1
+            # Collect any orphaned body lines before first @@
+            orphans: list[str] = []
+            while i < len(lines) and not lines[i].startswith("@@") and not lines[i].startswith("diff --git "):
+                l = lines[i]
+                if l[:1] in ("+", "-", " "):
+                    orphans.append(l)
+                    i += 1
+                else:
+                    break
+            if orphans:
+                n_old = sum(1 for l in orphans if l[:1] in (" ", "-"))
+                n_new = sum(1 for l in orphans if l[:1] in (" ", "+"))
+                out.append(f"@@ -1,{n_old} +1,{n_new} @@")
+                out.extend(orphans)
+    return out
+
+
 def _repair_dev_null_adds_using_bundle(
     lines: list[str], files: dict[str, str]
 ) -> list[str]:
@@ -494,6 +546,8 @@ def _extract_unified_diff(
         synced.extend(body_s)
         i = j
     lines = synced
+
+    lines = _repair_missing_file_headers(lines)
 
     if pr_head_bundle and pr_head_bundle.strip():
         bundle_files = _parse_pr_head_bundle_files(pr_head_bundle)
