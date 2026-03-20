@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     github_app_private_key: str | None = Field(default=None, alias="GITHUB_APP_PRIVATE_KEY")
     openrouter_api_key: SecretStr | None = Field(default=None, alias="OPENROUTER_API_KEY")
     model_name: str = Field(
-        default="openrouter/deepseek/deepseek-coder", alias="MODEL_NAME"
+        default="openai/gpt-4.1", alias="MODEL_NAME"
     )
     max_prompt_pr_diff: int = Field(default=80_000, ge=1000, alias="MAX_PROMPT_PR_DIFF")
     max_prompt_stack: int = Field(default=8_000, ge=1000, alias="MAX_PROMPT_STACK")

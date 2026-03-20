@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import time
 from dataclasses import dataclass
-from urllib import error, request
+from urllib import error, parse, request
 
 
 logger = logging.getLogger("codesense.github_api")
@@ -91,6 +92,8 @@ class GitHubPRFilesFetchResult:
     error_type: str | None = None
     error_message: str | None = None
     http_status: int | None = None
+    # Concatenated per-file ``patch`` strings from GET /pulls/{n}/files (base→head).
+    unified_diff_excerpt: str = ""
 
 
 @dataclass(slots=True)
@@ -230,13 +233,19 @@ def _fetch_pr_changed_files_sync(
         )
 
     files: list[str] = []
+    patch_chunks: list[str] = []
     for item in payload:
         if not isinstance(item, dict):
             continue
         filename = item.get("filename")
         if isinstance(filename, str) and filename:
             files.append(filename)
-    return GitHubPRFilesFetchResult(files=files)
+            raw_patch = item.get("patch")
+            if isinstance(raw_patch, str) and raw_patch.strip():
+                patch_chunks.append(f"### {filename} ###\n{raw_patch}")
+
+    excerpt = "\n\n".join(patch_chunks)
+    return GitHubPRFilesFetchResult(files=files, unified_diff_excerpt=excerpt)
 
 
 async def fetch_pr_changed_files(
@@ -288,6 +297,109 @@ async def fetch_pr_changed_files(
         )
 
     return result
+
+
+def _fetch_repo_file_text_at_ref_sync(
+    *,
+    repo_full_name: str,
+    filepath: str,
+    ref: str,
+    token: str,
+    max_bytes: int = 400_000,
+) -> str | None:
+    """GET /repos/.../contents/{path}?ref= for a single file at ``ref`` (e.g. PR head SHA)."""
+    filepath = filepath.strip()
+    if not filepath or "/" not in repo_full_name or not ref or not token:
+        return None
+    quoted_path = "/".join(parse.quote(seg, safe="") for seg in filepath.split("/"))
+    url = (
+        f"https://api.github.com/repos/{repo_full_name}/contents/{quoted_path}"
+        f"?ref={parse.quote(ref, safe='')}"
+    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "codesense-poc",
+    }
+    try:
+        req = request.Request(url=url, headers=headers, method="GET")
+        with request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("type") != "file":
+        return None
+    size = payload.get("size", 0)
+    if isinstance(size, int) and size > max_bytes:
+        return None
+    encoding = payload.get("encoding")
+    body_b64 = payload.get("content")
+    if encoding == "base64" and isinstance(body_b64, str):
+        raw = base64.b64decode("".join(body_b64.split()))
+        if len(raw) > max_bytes:
+            raw = raw[:max_bytes]
+        return raw.decode("utf-8", errors="replace")
+    dl = payload.get("download_url")
+    if isinstance(dl, str) and isinstance(size, int) and size <= max_bytes:
+        try:
+            dreq = request.Request(
+                url=dl,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "User-Agent": "codesense-poc",
+                },
+                method="GET",
+            )
+            with request.urlopen(dreq, timeout=20) as dresp:
+                raw = dresp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return None
+            return raw.decode("utf-8", errors="replace")
+        except Exception:
+            return None
+    return None
+
+
+def _build_pr_head_file_bundle_sync(
+    *,
+    repo_full_name: str,
+    paths: list[str],
+    head_sha: str,
+    token: str,
+    max_total: int,
+) -> str:
+    parts: list[str] = []
+    used = 0
+    for path in paths:
+        if used >= max_total:
+            break
+        room = max_total - used
+        if room < 120:
+            break
+        per_file_cap = min(80_000, max(room - 80, 0))
+        if per_file_cap < 400:
+            break
+        text = _fetch_repo_file_text_at_ref_sync(
+            repo_full_name=repo_full_name,
+            filepath=path,
+            ref=head_sha,
+            token=token,
+            max_bytes=per_file_cap,
+        )
+        if not text:
+            continue
+        header = f"===== {path} (PR head — '-' lines in your patch must match this) =====\n"
+        chunk = header + text
+        if not chunk.endswith("\n"):
+            chunk += "\n"
+        if len(chunk) > room:
+            chunk = chunk[: max(0, room - 20)] + "\n...<truncated>\n"
+        parts.append(chunk)
+        used += len(chunk)
+    return "\n".join(parts)
 
 
 def _fetch_pr_checkout_sync(
@@ -472,6 +584,36 @@ async def fetch_pr_checkout(
         )
 
     return result
+
+
+async def fetch_pr_head_file_bundle_for_paths(
+    *,
+    repo_full_name: str,
+    pr_number: int,
+    paths: list[str],
+    token: str | None,
+    max_total: int,
+) -> tuple[str | None, str]:
+    """
+    Resolve PR head SHA and fetch decoded text for each path at that commit.
+    Returns ``(head_sha, bundle)``; bundle may be empty if checkout or all reads fail.
+    """
+    if not token or not paths:
+        return None, ""
+    checkout = await fetch_pr_checkout(
+        repo_full_name=repo_full_name, pr_number=pr_number, token=token
+    )
+    if not checkout.found or not checkout.head_sha:
+        return None, ""
+    bundle = await asyncio.to_thread(
+        _build_pr_head_file_bundle_sync,
+        repo_full_name=repo_full_name,
+        paths=paths,
+        head_sha=checkout.head_sha,
+        token=token,
+        max_total=max_total,
+    )
+    return checkout.head_sha, bundle
 
 
 def _post_pr_comment_sync(

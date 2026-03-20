@@ -9,7 +9,11 @@ from app.config import settings
 from app.events import record_event
 
 from app.graph.state import ContextFile, PrimaryFile, TargetDossier, WorkflowState
-from app.integrations.github_api import fetch_pr_changed_files, resolve_token
+from app.integrations.github_api import (
+    fetch_pr_changed_files,
+    fetch_pr_head_file_bundle_for_paths,
+    resolve_token,
+)
 from app.integrations.llm_client import LLMClientError, OpenRouterClient
 
 logger = logging.getLogger("codesense.hunter")
@@ -118,8 +122,23 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
         ),
     )
 
-    # PR unified diff comes from the sandbox git checkout in the evaluator; API only lists paths.
-    state.pr_diff = "\n".join(changed_files)
+    excerpt = fetch_result.unified_diff_excerpt.strip()
+    path_list = "\n".join(changed_files)
+    state.pr_diff = excerpt if excerpt else path_list
+
+    state.pr_head_sha = None
+    state.pr_head_file_bundle = None
+    if token:
+        head_sha, bundle = await fetch_pr_head_file_bundle_for_paths(
+            repo_full_name=state.repo_full_name,
+            pr_number=state.pr_number,
+            paths=changed_files,
+            token=token,
+            max_total=min(settings.max_prompt_pr_diff, 240_000),
+        )
+        state.pr_head_sha = head_sha
+        if bundle.strip():
+            state.pr_head_file_bundle = bundle
 
     llm: OpenRouterClient | None = None
     if settings.openrouter_api_key:
@@ -134,9 +153,14 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             "thinking",
             data={"message": "Calling LLM to refine primary file, context, and risk."},
         )
-        diff_for_prompt = state.pr_diff
+        diff_for_prompt = state.pr_diff or ""
         if len(diff_for_prompt) > settings.max_prompt_pr_diff:
             diff_for_prompt = diff_for_prompt[: settings.max_prompt_pr_diff - 20] + "\n...<truncated>"
+        diff_label = (
+            "GitHub per-file unified diff excerpts (base→head)"
+            if excerpt
+            else "Changed paths (GitHub did not return per-file patches)"
+        )
         try:
             raw = await llm.complete_text(
                 request_id=state.request_id,
@@ -149,7 +173,7 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 user_prompt=(
                     f"bug_id: {state.bug_id}\nrepo: {state.repo_full_name}\n"
                     f"pr_number: {state.pr_number}\nchanged_files: {json.dumps(changed_files)}\n\n"
-                    f"Changed paths (one per line):\n{diff_for_prompt}"
+                    f"{diff_label}:\n{diff_for_prompt}"
                 ),
                 timeout_seconds=60,
                 max_tokens=2048,

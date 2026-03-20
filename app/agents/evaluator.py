@@ -1,15 +1,38 @@
 from __future__ import annotations
 
+import json
 import logging
+from typing import Any
 
-from app.config import file_config, settings
+from pydantic import BaseModel, Field, ValidationError
+
+from app.config import SandboxConfig, file_config, settings
 from app.events import record_event
-from app.graph.state import EvaluatorLogs, WorkflowState
+from app.graph.state import EvaluatorLogs, GitPatch, WorkflowState
 from app.integrations.github_api import resolve_token
 from app.integrations.llm_client import LLMClientError, OpenRouterClient
 from app.services.docker_executor import execute_patch_in_sandbox
 
 logger = logging.getLogger("codesense.evaluator")
+
+_MAX_PLAN_STEPS = 12
+_MAX_STEP_RUN = 4000
+
+
+class _PlanStep(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    run: str = Field(min_length=1, max_length=_MAX_STEP_RUN)
+
+
+class _PlanPayload(BaseModel):
+    steps: list[_PlanStep] = Field(min_length=1, max_length=_MAX_PLAN_STEPS)
+    rationale: str = ""
+
+
+class _FailureGuidePayload(BaseModel):
+    instructions_for_coder: str = ""
+    summary_for_coder: str = ""
+
 
 def _truncate_log(text: str, cap: int | None = None) -> str:
     limit = cap if cap is not None else settings.stream_log_max_chars
@@ -23,6 +46,136 @@ def _is_patch_contract_valid(patch_content: str) -> bool:
         return False
     lines = patch_content.splitlines()
     return bool(lines) and lines[0].startswith("diff --git ")
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    t = text.strip()
+    if t.startswith("```"):
+        lines = t.split("\n")
+        lines = lines[1:] if lines else lines
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        t = "\n".join(lines).strip()
+    start, end = t.find("{"), t.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        obj = json.loads(t[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _workflow_context(state: WorkflowState) -> dict[str, Any]:
+    dossier = state.target_dossier
+    return {
+        "repo_full_name": state.repo_full_name,
+        "pr_number": state.pr_number,
+        "attempt": state.attempt_count,
+        "primary_file": dossier.primary_file.model_dump() if dossier else None,
+        "context_files": [c.model_dump() for c in dossier.context_files]
+        if dossier
+        else [],
+        "hunter_analysis": dossier.hunter_analysis if dossier else None,
+    }
+
+
+async def _llm_sandbox_run_plan(
+    state: WorkflowState,
+    sandbox: SandboxConfig,
+    test_command: str,
+    llm: OpenRouterClient,
+) -> list[tuple[str, str]] | None:
+    """Returns ordered (step_id, shell) or None to fall back to legacy stack detection in Docker."""
+    cap = settings.max_prompt_pr_diff
+    bundle = (state.pr_head_file_bundle or "").strip()
+    if bundle and len(bundle) > min(120_000, cap - 10_000):
+        bundle = bundle[: min(120_000, cap - 10_000) - 24] + "\n...<truncated>\n"
+    diff = (state.pr_diff or "").strip()
+    room = max(4_000, cap - len(bundle) - 14_000)
+    if len(diff) > room:
+        diff = diff[: room - 24] + "\n...<truncated>\n"
+
+    ctx = json.dumps(_workflow_context(state), indent=2)[:10_000]
+    user = (
+        f"Docker image (fixed): {sandbox.image}\n"
+        f"Default test_command hint: {test_command!r}\n"
+        f"Optional setup_command from CodeSense host config: {sandbox.setup_command!r}\n\n"
+        f"Workflow context:\n{ctx}\n\n"
+        f"PR head file bundle (exact paths for the coding agent; sandbox runs on patched tree):\n{bundle}\n\n"
+        f"GitHub PR file patches or path list:\n{diff}\n\n"
+        'Reply JSON only: {"steps":[{"id":"setup","run":"..."},{"id":"test","run":"..."}],"rationale":"..."}\n'
+        "Each `run` runs under `set -e` with cwd /workspace/repo (patched PR head). "
+        f"Max {_MAX_PLAN_STEPS} steps; each run ≤ {_MAX_STEP_RUN} chars. "
+        "Include dependency/install steps before tests when needed."
+    )
+    try:
+        raw = await llm.complete_text(
+            request_id=state.request_id,
+            bug_id=state.bug_id,
+            system_prompt=(
+                "You output ONLY JSON: steps (array of {id, run}) and rationale. "
+                "Shell runs in Linux Docker. No markdown."
+            ),
+            user_prompt=user,
+            timeout_seconds=120,
+            max_tokens=4096,
+            temperature=0.1,
+        )
+    except LLMClientError as exc:
+        logger.warning("Sandbox plan LLM failed: %s", exc)
+        return None
+    data = _extract_json_object(raw)
+    if not data:
+        return None
+    try:
+        plan = _PlanPayload.model_validate(data)
+    except ValidationError as exc:
+        logger.warning("Sandbox plan JSON invalid: %s", exc)
+        return None
+    return [(s.id, s.run) for s in plan.steps]
+
+
+async def _llm_failure_guidance(
+    state: WorkflowState,
+    patch: GitPatch,
+    *,
+    exit_code: int,
+    error_type: str | None,
+    trace: str,
+    failed_step_id: str | None,
+    llm: OpenRouterClient,
+) -> _FailureGuidePayload | None:
+    tail = trace[-settings.max_prompt_stack :]
+    step_note = f"failed_step_id={failed_step_id!r}\n" if failed_step_id else ""
+    user = (
+        f"{step_note}exit_code={exit_code}\nerror_type={error_type!r}\n"
+        f"test_command_hint={patch.test_command_to_run!r}\n\n"
+        f"Workflow:\n{json.dumps(_workflow_context(state), indent=2)[:8000]}\n\n"
+        f"Log tail:\n{tail}\n\n"
+        "Reply JSON only: "
+        '{"instructions_for_coder":"precise fix guidance","summary_for_coder":"one line"}\n'
+        "instructions_for_coder must be actionable (files, errors from log); no invention."
+    )
+    try:
+        raw = await llm.complete_text(
+            request_id=state.request_id,
+            bug_id=state.bug_id,
+            system_prompt="You guide a patch-generating coding agent after CI failure. JSON only.",
+            user_prompt=user,
+            timeout_seconds=90,
+            max_tokens=2048,
+            temperature=0.1,
+        )
+    except LLMClientError:
+        return None
+    data = _extract_json_object(raw)
+    if not data:
+        return None
+    try:
+        return _FailureGuidePayload.model_validate(data)
+    except ValidationError:
+        return None
 
 
 async def run_evaluator(state: WorkflowState) -> WorkflowState:
@@ -105,8 +258,6 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
-    # Sandbox resolves test commands (patch → LLM on repo YAML if configured → codesense.yaml → stack detector).
-    # We only reject if the command is completely empty.
     if not patch.test_command_to_run or not patch.test_command_to_run.strip():
         state.final_status = "FAIL"
         state.evaluator_logs = EvaluatorLogs(
@@ -131,12 +282,41 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
+    llm: OpenRouterClient | None = None
+    if settings.openrouter_api_key:
+        llm = OpenRouterClient(
+            model_name=settings.model_name,
+            api_key=settings.openrouter_api_key.get_secret_value(),
+        )
+
+    llm_plan_steps: list[tuple[str, str]] | None = None
+    if llm is not None:
+        await record_event(
+            state.request_id,
+            "evaluator",
+            "thinking",
+            data={"message": "LLM: building sandbox command plan (steps for container)."},
+        )
+        llm_plan_steps = await _llm_sandbox_run_plan(
+            state, sandbox_config, patch.test_command_to_run, llm
+        )
+        if llm_plan_steps:
+            await record_event(
+                state.request_id,
+                "evaluator",
+                "thinking",
+                data={
+                    "message": f"LLM sandbox plan: {len(llm_plan_steps)} step(s).",
+                    "plan_step_ids": [s[0] for s in llm_plan_steps],
+                },
+            )
+
     await record_event(
         state.request_id,
         "evaluator",
         "thinking",
         data={
-            "message": "Running clone + patch apply + tests (Docker; optional LLM on repo YAML).",
+            "message": "Running clone + patch apply + tests (Docker).",
         },
     )
 
@@ -149,6 +329,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         test_command=patch.test_command_to_run,
         sandbox=sandbox_config,
         github_token=token,
+        llm_plan_steps=llm_plan_steps,
     )
 
     if sandbox_result.success:
@@ -211,54 +392,46 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         },
     )
 
-    llm_summary: str | None = None
-    llm: OpenRouterClient | None = None
-    if settings.openrouter_api_key:
-        llm = OpenRouterClient(
-            model_name=settings.model_name,
-            api_key=settings.openrouter_api_key.get_secret_value(),
-        )
-    trace_for_llm = combined_trace
-    if len(trace_for_llm) > settings.max_prompt_stack:
-        trace_for_llm = trace_for_llm[: settings.max_prompt_stack - 15] + "\n...<truncated>"
+    guide: _FailureGuidePayload | None = None
     if llm is not None:
-        try:
-            llm_summary = await llm.complete_text(
-                request_id=state.request_id,
-                bug_id=state.bug_id,
-                system_prompt=(
-                    "Summarize this test failure for a coding agent revising a patch. "
-                    "Be concise; do not invent paths or line numbers not in the log."
-                ),
-                user_prompt=(
-                    f"exit_code={sandbox_result.exit_code} test_command={patch.test_command_to_run} "
-                    f"error_type={sandbox_result.error_type}\n\n{trace_for_llm}"
-                ),
-                timeout_seconds=60,
-                max_tokens=1500,
-                temperature=0.1,
-            )
+        await record_event(
+            state.request_id,
+            "evaluator",
+            "thinking",
+            data={"message": "LLM: guidance for coder from evaluator (failure)."},
+        )
+        guide = await _llm_failure_guidance(
+            state,
+            patch,
+            exit_code=sandbox_result.exit_code,
+            error_type=sandbox_result.error_type,
+            trace=combined_trace,
+            failed_step_id=sandbox_result.failed_step_id,
+            llm=llm,
+        )
+        if guide:
             await record_event(
                 state.request_id,
                 "evaluator",
                 "thinking",
                 data={
-                    "message": "OpenRouter failure summary (for Coder retry)",
-                    "openrouter_failure_summary": _truncate_log(llm_summary or ""),
+                    "message": "Evaluator LLM guidance ready for Coder retry.",
+                    "evaluator_instructions_preview": _truncate_log(
+                        guide.instructions_for_coder or "", cap=4000
+                    ),
                 },
             )
-        except LLMClientError:
-            logger.warning(
-                "Evaluator LLM summary failed",
-                extra={"request_id": state.request_id, "bug_id": state.bug_id},
-            )
+
+    summary = (guide.summary_for_coder if guide else None) or None
+    instructions = (guide.instructions_for_coder if guide else None) or None
 
     state.evaluator_logs = EvaluatorLogs(
         status="FAIL",
         exit_code=sandbox_result.exit_code,
         stack_trace=combined_trace,
         evaluator_feedback=feedback,
-        llm_summary_for_coder=llm_summary,
+        llm_summary_for_coder=summary or instructions,
+        evaluator_instructions_for_coder=instructions,
     )
     logger.info(
         "Evaluator output",

@@ -35,6 +35,7 @@ class EvaluatorLogs(BaseModel):
     stack_trace: str
     evaluator_feedback: str
     llm_summary_for_coder: str | None = None
+    evaluator_instructions_for_coder: str | None = None
 
 
 class WorkflowState(BaseModel):
@@ -53,6 +54,9 @@ class WorkflowState(BaseModel):
 
     target_dossier: TargetDossier | None = None
     pr_diff: str | None = None
+    # PR head SHA and raw file texts at that commit (for accurate git apply baselines).
+    pr_head_sha: str | None = None
+    pr_head_file_bundle: str | None = None
     git_patch: GitPatch | None = None
     evaluator_logs: EvaluatorLogs | None = None
 

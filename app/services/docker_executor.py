@@ -6,6 +6,9 @@ FastAPI app. Git clone/fetch/checkout happen in a **host temp directory** first;
 bind-mount that directory to ``/workspace``. Docker Desktop (or Linux dockerd) must be running
 when you start ``uvicorn`` locally.
 
+The job sandbox container tails ``/workspace/codesense_sandbox.log`` as PID1; each ``docker exec``
+tees clone/patch/test output into that file so ``docker logs <container>`` matches the API stream.
+
 After clone + patch, YAML from the repo (``codesense.yaml``, ``docker-compose*.yml``, etc.) can be
 sent to the LLM to infer per-stack test commands when ``OPENROUTER_API_KEY`` is set. Otherwise:
 patch override → repo ``codesense.yaml`` → stack detection.
@@ -13,9 +16,12 @@ patch override → repo ``codesense.yaml`` → stack detection.
 
 import asyncio
 import base64
+import io
 import json
 import logging
+import shlex
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -41,6 +47,29 @@ logger = logging.getLogger("codesense.docker_executor")
 # Labels so we can force-remove any sandbox containers left for a job after GitHub reporting.
 SANDBOX_JOB_LABEL = "codesense.request_id"
 SANDBOX_ROLE_LABEL = "codesense.role"
+
+# Job sandbox: PID1 tails this file so ``docker logs <container>`` shows clone/patch/test output
+# (otherwise only ``docker exec`` streams to the API and Docker Desktop stays empty).
+SANDBOX_CONSOLE_LOG_NAME = "codesense_sandbox.log"
+SANDBOX_CONSOLE_LOG_PATH = f"/workspace/{SANDBOX_CONSOLE_LOG_NAME}"
+
+# Shared shell preamble for clone/patch ``docker exec`` scripts (ensure git in minimal images).
+_SH_ENSURE_GIT_PREFIX = r"""
+    set -e
+    if ! command -v git >/dev/null 2>&1; then
+      if [ -f /etc/debian_version ]; then
+        export DEBIAN_FRONTEND=noninteractive
+        export TERM=dumb
+        apt-get update -y && apt-get install -y git ca-certificates
+      elif [ -f /etc/alpine-release ]; then
+        apk add --no-cache git ca-certificates
+      else
+"""
+_SH_ENSURE_GIT_SUFFIX = r"""      fi
+    fi
+"""
+_SH_CLONE_GIT_INSTALL_ELSE = '        echo "__CS_EVT__git_install_failed"\n        exit 210\n'
+_SH_PATCH_GIT_INSTALL_ELSE = "        exit 210\n"
 
 
 def sandbox_container_labels(request_id: str, role: str) -> dict[str, str]:
@@ -101,6 +130,7 @@ class SandboxExecutionResult:
     error_type: str | None = None
     error_message: str | None = None
     error_classification: str | None = None
+    failed_step_id: str | None = None
 
 
 def _truncate(text: str, *, limit: int | None = None) -> str:
@@ -116,6 +146,29 @@ def _auth_clone_url(clone_url: str, token: str | None) -> str:
     if clone_url.startswith("https://"):
         return clone_url.replace("https://", f"https://x-access-token:{token}@", 1)
     return clone_url
+
+
+def _put_codesense_patch_into_workspace(container: Any, patch_content: str) -> None:
+    """
+    Ensure ``/workspace/.codesense_patch/codesense.patch`` exists inside the job container.
+
+    When the API runs inside Docker and bind-mounts a temp dir from *inside* that container,
+    files written on the host side before ``containers.run`` may not appear in the sandbox
+    (the daemon mounts a path on the Docker VM, not the API container's overlay). Cloning in
+    the sandbox still works because it writes through the mount. ``docker put_archive`` writes
+    through the same mount so ``git apply`` can see the patch.
+    """
+    raw = patch_content.encode("utf-8")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        arcname = ".codesense_patch/codesense.patch"
+        info = tarfile.TarInfo(name=arcname)
+        info.size = len(raw)
+        tf.addfile(info, io.BytesIO(raw))
+    buf.seek(0)
+    data = buf.read()
+    if not container.put_archive("/workspace", data):
+        raise RuntimeError("docker put_archive for codesense.patch returned False")
 
 
 def _sandbox_apt_env() -> dict[str, str]:
@@ -137,6 +190,25 @@ def _merge_exec_env(
     return out
 
 
+def _maybe_mirror_exec_for_docker_logs(shell_script: str, log_path: str) -> str:
+    """
+    Append combined stdout/stderr of the inner script to ``log_path`` while preserving the
+    original exit code. Job containers run ``tail -f`` on this file as PID1 so
+    ``docker logs`` matches what the API captures from ``docker exec``.
+    """
+    b64 = base64.b64encode(shell_script.encode("utf-8")).decode("ascii")
+    inner = (
+        f"inner=$(echo {shlex.quote(b64)} | base64 -d); "
+        f'eval "$inner" 2>&1 | tee -a {shlex.quote(log_path)}; '
+        f"exit ${{PIPESTATUS[0]}}"
+    )
+    mirrored = f"bash -ceuo pipefail {shlex.quote(inner)}"
+    return (
+        f"if command -v bash >/dev/null 2>&1; then {mirrored}; "
+        f"else exec sh -c {shlex.quote(shell_script)}; fi"
+    )
+
+
 def _exec_sh_in_container(
     container: Any,
     shell_script: str,
@@ -148,8 +220,11 @@ def _exec_sh_in_container(
     scm_markers: dict[str, str],
     request_id: str,
     bug_id: str,
+    mirror_log_path: str | None = None,
 ) -> tuple[int, str]:
     """Run ``sh -c`` in an existing container; stream chunks, emit SCM markers, return exit + output."""
+    if mirror_log_path:
+        shell_script = _maybe_mirror_exec_for_docker_logs(shell_script, mirror_log_path)
     api = container.client.api
     merged = _merge_exec_env(_sandbox_apt_env(), environment)
     env_list = [f"{k}={v}" for k, v in merged.items()] if merged else None
@@ -232,7 +307,7 @@ def _classify_error(error_type: str | None) -> str | None:
     infra_errors = {"docker_sdk_missing", "docker_error", "checkout_failed"}
     scm_errors = {"git_clone_failed", "git_fetch_failed", "git_checkout_failed"}
     patch_errors = {"patch_check_failed", "patch_apply_failed"}
-    runtime_errors = {"container_error", "test_command_failed"}
+    runtime_errors = {"container_error", "test_command_failed", "evaluator_step_exec_failed"}
 
     if error_type in timeout_errors:
         return "timeout"
@@ -256,6 +331,7 @@ def _result(
     start: float,
     error_type: str | None = None,
     error_message: str | None = None,
+    failed_step_id: str | None = None,
 ) -> SandboxExecutionResult:
     return SandboxExecutionResult(
         success=success,
@@ -266,11 +342,49 @@ def _result(
         error_type=error_type,
         error_message=error_message,
         error_classification=_classify_error(error_type),
+        failed_step_id=failed_step_id,
     )
 
 
 def _stack_label(stack: StackConfig) -> str:
     return f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
+
+
+def _resolve_stack_full_command(
+    stack: StackConfig,
+    merged_config: FileConfig,
+    raw_yaml: dict | None,
+    patch_test_command: str,
+    llm_test_command: str | None,
+) -> tuple[str, str]:
+    """
+    Build the shell command used to run tests for one stack.
+
+    Returns ``(full_cmd, cmd_source)`` with source describing resolution order:
+    patch override → LLM → ``codesense.yaml`` → stack detector default.
+    """
+    effective_setup = (
+        merged_config.sandbox.setup_command
+        if merged_config.sandbox.setup_command is not None
+        else (stack.setup_command or "")
+    ).strip()
+    pt = (patch_test_command or "").strip()
+    if pt and pt.lower() != "auto":
+        chosen_test = pt
+        cmd_source = "patch override"
+    elif llm_test_command:
+        chosen_test = llm_test_command.strip()
+        cmd_source = "llm inference"
+    elif explicit_testing_command_in_raw(raw_yaml):
+        chosen_test = merged_config.testing.command.strip()
+        cmd_source = "codesense.yaml.testing.command"
+    else:
+        chosen_test = stack.test_command
+        cmd_source = "stack detector"
+    full_cmd = (
+        f"{effective_setup} && {chosen_test}" if effective_setup else chosen_test
+    )
+    return full_cmd, cmd_source
 
 
 def _collect_repo_yaml_texts(workdir: Path) -> str:
@@ -395,6 +509,7 @@ def _run_container_for_stack(
     *,
     job_container: Any | None = None,
     emit_event: Callable[[dict[str, Any]], None] | None = None,
+    exec_mirror_log_path: str | None = None,
 ) -> SandboxExecutionResult:
     """
     Run tests for one stack in either a dedicated short-lived container (legacy)
@@ -424,25 +539,12 @@ def _run_container_for_stack(
         else detected.image
     )
 
-    effective_setup = (
-        merged_config.sandbox.setup_command
-        if merged_config.sandbox.setup_command is not None
-        else (detected.setup_command or "")
-    ).strip()
-    pt = (patch_test_command or "").strip()
-    if pt and pt.lower() != "auto":
-        chosen_test = pt
-    elif llm_test_command:
-        chosen_test = llm_test_command.strip()
-    elif explicit_testing_command_in_raw(raw_yaml):
-        chosen_test = merged_config.testing.command.strip()
-    else:
-        chosen_test = detected.test_command
-
-    full_cmd = (
-        f"{effective_setup} && {chosen_test}"
-        if effective_setup
-        else chosen_test
+    full_cmd, _ = _resolve_stack_full_command(
+        detected,
+        merged_config,
+        raw_yaml,
+        patch_test_command,
+        llm_test_command,
     )
 
     emit = emit_event or (lambda _p: None)
@@ -461,6 +563,7 @@ def _run_container_for_stack(
                 scm_markers={},
                 request_id=request_id,
                 bug_id=bug_id,
+                mirror_log_path=exec_mirror_log_path,
             )
         except (DockerException, APIError) as exc:
             return SandboxExecutionResult(
@@ -625,6 +728,7 @@ def _execute_sync(
     head_sha: str,
     github_token: str | None,
     emit_event: Callable[[dict[str, Any]], None] | None = None,
+    llm_plan_steps: list[tuple[str, str]] | None = None,
 ) -> SandboxExecutionResult:
     start = time.perf_counter()
     patch_apply_start = 0.0
@@ -656,13 +760,13 @@ def _execute_sync(
         patch_dir.mkdir(parents=True, exist_ok=True)
         patch_path = patch_dir / "codesense.patch"
         patch_path.write_text(patch_content, encoding="utf-8")
+        # Tailed by PID1 in the job container; ``docker logs`` shows all mirrored exec output.
+        (workdir / SANDBOX_CONSOLE_LOG_NAME).write_bytes(b"")
 
         docker_client = None
         try:
-            import docker  # type: ignore
-
             docker_client = docker.from_env()
-        except Exception:
+        except Exception as exc:
             return _result(
                 success=False,
                 exit_code=90,
@@ -670,7 +774,7 @@ def _execute_sync(
                 stderr="",
                 start=start,
                 error_type="docker_sdk_missing",
-                error_message="Docker SDK unavailable during sandbox prep.",
+                error_message=f"Could not initialize Docker client: {exc}",
             )
 
         try:
@@ -703,21 +807,11 @@ def _execute_sync(
                 "CODESENSE_HEAD_SHA": head_sha,
             }
 
-            clone_script = r"""
-    set -e
-    if ! command -v git >/dev/null 2>&1; then
-      if [ -f /etc/debian_version ]; then
-        export DEBIAN_FRONTEND=noninteractive
-        export TERM=dumb
-        apt-get update -y && apt-get install -y git ca-certificates
-      elif [ -f /etc/alpine-release ]; then
-        apk add --no-cache git ca-certificates
-      else
-        echo "__CS_EVT__git_install_failed"
-        exit 210
-      fi
-    fi
-
+            clone_script = (
+                _SH_ENSURE_GIT_PREFIX
+                + _SH_CLONE_GIT_INSTALL_ELSE
+                + _SH_ENSURE_GIT_SUFFIX
+                + r"""
     echo "__CS_EVT__container_prep_clone_started"
     rm -rf /workspace/repo
 
@@ -730,21 +824,13 @@ def _execute_sync(
     git -C /workspace/repo checkout --detach "$CODESENSE_HEAD_SHA" || exit 203
     echo "__CS_EVT__scm_checkout_completed"
     """
+            )
 
-            patch_script = r"""
-    set -e
-    if ! command -v git >/dev/null 2>&1; then
-      if [ -f /etc/debian_version ]; then
-        export DEBIAN_FRONTEND=noninteractive
-        export TERM=dumb
-        apt-get update -y && apt-get install -y git ca-certificates
-      elif [ -f /etc/alpine-release ]; then
-        apk add --no-cache git ca-certificates
-      else
-        exit 210
-      fi
-    fi
-
+            patch_script = (
+                _SH_ENSURE_GIT_PREFIX
+                + _SH_PATCH_GIT_INSTALL_ELSE
+                + _SH_ENSURE_GIT_SUFFIX
+                + r"""
     echo "__CS_EVT__patch_check_started"
     git -C /workspace/repo apply --check /workspace/.codesense_patch/codesense.patch || exit 205
     echo "__CS_EVT__patch_check_completed"
@@ -753,11 +839,17 @@ def _execute_sync(
     git -C /workspace/repo apply /workspace/.codesense_patch/codesense.patch || exit 206
     echo "__CS_EVT__patch_apply_completed"
     """
+            )
 
             run_kw: dict[str, Any] = {
                 "image": image,
-                # Idle PID 1; clone/patch/tests use ``docker exec`` (see CodeSense UI / API logs).
-                "command": ["tail", "-f", "/dev/null"],
+                # PID1 tails the log file; each ``docker exec`` tees into it so ``docker logs`` works.
+                "command": [
+                    "sh",
+                    "-c",
+                    f"touch {SANDBOX_CONSOLE_LOG_PATH} && "
+                    f"exec tail -n +1 -f {SANDBOX_CONSOLE_LOG_PATH}",
+                ],
                 "working_dir": "/workspace",
                 "volumes": {str(workdir): {"bind": "/workspace", "mode": "rw"}},
                 "detach": True,
@@ -793,239 +885,290 @@ def _execute_sync(
 
             try:
                 emit(
-                    {"message": "sandbox_prepare: clone + checkout (exec in job container)."}
-                )
-                try:
-                    status_code, out_clone = _exec_sh_in_container(
-                        job_container,
-                        clone_script,
-                        workdir="/workspace",
-                        environment=clone_env,
-                        timeout_seconds=int(sandbox.timeout_seconds),
-                        emit=emit,
-                        scm_markers=scm_markers,
-                        request_id=request_id,
-                        bug_id=bug_id,
-                    )
-                except Exception as exc:
-                    return _result(
-                        success=False,
-                        exit_code=98,
-                        stdout=stdout,
-                        stderr=stderr,
-                        start=start,
-                        error_type="docker_error",
-                        error_message=f"Docker exec failed during clone: {exc}",
-                    )
-                stdout += out_clone
-
-                if status_code != 0:
-                    if status_code == 97:
-                        return _result(
-                            success=False,
-                            exit_code=97,
-                            stdout=stdout,
-                            stderr=stderr,
-                            start=start,
-                            error_type="timeout",
-                            error_message="Sandbox timed out during clone+checkout.",
-                        )
-                    error_map = {
-                        201: "git_clone_failed",
-                        202: "git_fetch_failed",
-                        203: "git_checkout_failed",
-                        210: "infrastructure",
+                    {
+                        "message": "sandbox_prepare: injecting patch into workspace (docker-safe).",
                     }
-                    error_type = error_map.get(status_code, "infrastructure")
-                    return _result(
-                        success=False,
-                        exit_code=status_code,
-                        stdout=stdout,
-                        stderr=stderr,
-                        start=start,
-                        error_type=error_type,
-                        error_message="Container clone+checkout failed.",
-                    )
-
-                # ── YAML load (after clone, before patch) ───────────────────────
-                emit({"message": "config: loading codesense.yaml (if present)."})
-                base_for_merge = FileConfig(testing=file_config.testing, sandbox=sandbox)
-                merged_codesense, raw_codesense = resolve_codesense_yaml_from_workdir(
-                    repo_root, base_for_merge
                 )
-                if raw_codesense is not None:
-                    emit({"message": "config: codesense.yaml loaded."})
-                else:
-                    emit({"message": "config: codesense.yaml not found; using defaults."})
+                _put_codesense_patch_into_workspace(job_container, patch_content)
+            except Exception as exc:
+                return _result(
+                    success=False,
+                    exit_code=98,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type="docker_error",
+                    error_message=f"Could not copy patch into sandbox: {exc}",
+                )
 
-                emit({"message": "sandbox_prepare: applying patch (exec in job container)."})
-                try:
-                    status_code2, out_patch = _exec_sh_in_container(
-                        job_container,
-                        patch_script,
-                        workdir="/workspace",
-                        environment=None,
-                        timeout_seconds=int(sandbox.timeout_seconds),
-                        emit=emit,
-                        scm_markers=scm_markers,
-                        request_id=request_id,
-                        bug_id=bug_id,
-                    )
-                except Exception as exc:
+            emit(
+                {"message": "sandbox_prepare: clone + checkout (exec in job container)."}
+            )
+            try:
+                status_code, out_clone = _exec_sh_in_container(
+                    job_container,
+                    clone_script,
+                    workdir="/workspace",
+                    environment=clone_env,
+                    timeout_seconds=int(sandbox.timeout_seconds),
+                    emit=emit,
+                    scm_markers=scm_markers,
+                    request_id=request_id,
+                    bug_id=bug_id,
+                    mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
+                )
+            except Exception as exc:
+                return _result(
+                    success=False,
+                    exit_code=98,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type="docker_error",
+                    error_message=f"Docker exec failed during clone: {exc}",
+                )
+            stdout += out_clone
+
+            if status_code != 0:
+                if status_code == 97:
                     return _result(
                         success=False,
-                        exit_code=98,
+                        exit_code=97,
                         stdout=stdout,
                         stderr=stderr,
                         start=start,
-                        error_type="docker_error",
-                        error_message=f"Docker exec failed during patch: {exc}",
+                        error_type="timeout",
+                        error_message="Sandbox timed out during clone+checkout.",
                     )
-                stdout += out_patch
+                error_map = {
+                    201: "git_clone_failed",
+                    202: "git_fetch_failed",
+                    203: "git_checkout_failed",
+                    210: "infrastructure",
+                }
+                error_type = error_map.get(status_code, "infrastructure")
+                return _result(
+                    success=False,
+                    exit_code=status_code,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type=error_type,
+                    error_message="Container clone+checkout failed.",
+                )
 
-                if status_code2 != 0:
-                    if status_code2 == 97:
-                        return _result(
-                            success=False,
-                            exit_code=97,
-                            stdout=stdout,
-                            stderr=stderr,
-                            start=start,
-                            error_type="timeout",
-                            error_message="Sandbox timed out during patch apply.",
-                        )
-                    error_map2 = {
-                        205: "patch_check_failed",
-                        206: "patch_apply_failed",
-                        210: "infrastructure",
-                    }
-                    error_type2 = error_map2.get(status_code2, "patch_apply_failed")
+            # ── YAML load (after clone, before patch) ───────────────────────
+            emit({"message": "config: loading codesense.yaml (if present)."})
+            base_for_merge = FileConfig(testing=file_config.testing, sandbox=sandbox)
+            merged_codesense, raw_codesense = resolve_codesense_yaml_from_workdir(
+                repo_root, base_for_merge
+            )
+            if raw_codesense is not None:
+                emit({"message": "config: codesense.yaml loaded."})
+            else:
+                emit({"message": "config: codesense.yaml not found; using defaults."})
+
+            emit({"message": "sandbox_prepare: applying patch (exec in job container)."})
+            try:
+                status_code2, out_patch = _exec_sh_in_container(
+                    job_container,
+                    patch_script,
+                    workdir="/workspace",
+                    environment=None,
+                    timeout_seconds=int(sandbox.timeout_seconds),
+                    emit=emit,
+                    scm_markers=scm_markers,
+                    request_id=request_id,
+                    bug_id=bug_id,
+                    mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
+                )
+            except Exception as exc:
+                return _result(
+                    success=False,
+                    exit_code=98,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type="docker_error",
+                    error_message=f"Docker exec failed during patch: {exc}",
+                )
+            stdout += out_patch
+
+            if status_code2 != 0:
+                if status_code2 == 97:
                     return _result(
                         success=False,
-                        exit_code=status_code2,
+                        exit_code=97,
                         stdout=stdout,
                         stderr=stderr,
                         start=start,
-                        error_type=error_type2,
-                        error_message="Container patch apply failed.",
+                        error_type="timeout",
+                        error_message="Sandbox timed out during patch apply.",
                     )
+                error_map2 = {
+                    205: "patch_check_failed",
+                    206: "patch_apply_failed",
+                    210: "infrastructure",
+                }
+                error_type2 = error_map2.get(status_code2, "patch_apply_failed")
+                return _result(
+                    success=False,
+                    exit_code=status_code2,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type=error_type2,
+                    error_message="Container patch apply failed.",
+                )
 
-                emit({"message": "patch: patch apply completed (repo is patched)."})
+            emit({"message": "patch: patch apply completed (repo is patched)."})
 
-                # ── Stack detection after patch ────────────────────────────────
-                stacks = detect_all_stacks(repo_root)
-                if not stacks:
-                    return _result(
-                        success=False,
-                        exit_code=99,
-                        stdout=stdout,
-                        stderr=stderr,
-                        start=start,
-                        error_type="unknown_stack",
-                        error_message="Could not detect tech stack after patch apply.",
-                    )
-
+            if llm_plan_steps:
                 emit(
                     {
-                        "message": "stacks: detected "
-                        + str(len(stacks))
-                        + " stack(s): "
-                        + ", ".join(
-                            f"{s.language}{'/' + s.subdir if s.subdir else ''}"
-                            for s in stacks
-                        ),
+                        "message": f"llm_plan: running {len(llm_plan_steps)} evaluator-planned step(s).",
                     }
                 )
-
-                # Deterministic mode (codesense_det): do not infer per-stack test
-                # commands via LLM. We use explicit `codesense.yaml.testing.command`
-                # when present, otherwise stack detector defaults.
-                llm_cmds = None
-
-                # ── Emit commands we will run (from YAML + stack detection) ─
-                for stack in stacks:
-                    label = f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
-                    pt = (test_command or "").strip()
-                    explicit_cmd = explicit_testing_command_in_raw(raw_codesense)
-                    if pt and pt.lower() != "auto":
-                        chosen_test = pt
-                        cmd_source = "patch override"
-                    elif explicit_cmd:
-                        chosen_test = merged_codesense.testing.command.strip()
-                        cmd_source = "codesense.yaml.testing.command"
-                    else:
-                        chosen_test = stack.test_command
-                        cmd_source = "stack detector"
-
-                    effective_setup = (
-                        merged_codesense.sandbox.setup_command
-                        if merged_codesense.sandbox.setup_command is not None
-                        else (stack.setup_command or "")
-                    ).strip()
-                    full_cmd = (
-                        f"{effective_setup} && {chosen_test}"
-                        if effective_setup
-                        else chosen_test
-                    )
-                    emit({"message": f"commands: {label} ({cmd_source}) -> {full_cmd}"})
-
-                # ── Tests: exec per stack in the same job container ───────────
-                per_stack_results: dict[str, SandboxExecutionResult] = {}
-                for stack in stacks:
-                    label = f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
-                    emit({"message": f"tests: starting {label}."})
-                    per_stack_results[label] = _run_container_for_stack(
-                        stack,
-                        repo_root,
-                        merged_codesense,
-                        raw_codesense,
-                        test_command,
-                        llm_cmds.get(_stack_label(stack)) if llm_cmds else None,
-                        request_id,
-                        bug_id,
-                        repo_full_name,
-                        job_container=job_container,
-                        emit_event=emit,
-                    )
-                    emit(
-                        {
-                            "message": f"tests: finished {label} (success={per_stack_results[label].success}, exit_code={per_stack_results[label].exit_code})."
-                        }
-                    )
-
-                # ── Aggregate ───────────────────────────────────────────────
-                overall_success = all(r.success for r in per_stack_results.values())
                 combined_stdout = stdout
-                for label, r in per_stack_results.items():
-                    combined_stdout += (
-                        f"\n{'=' * 60}\n=== {label} ===\n{'=' * 60}\n{r.stdout}"
-                    )
-
-                failing = {lbl: r for lbl, r in per_stack_results.items() if not r.success}
-                first_fail = next(iter(failing.values()), None)
-
+                for step_id, step_run in llm_plan_steps:
+                    emit({"message": f"llm_plan: step {step_id!r} start."})
+                    script = f"set -e\nexport CI=1\n{step_run.strip()}"
+                    try:
+                        code, chunk = _exec_sh_in_container(
+                            job_container,
+                            script,
+                            workdir="/workspace/repo",
+                            environment=None,
+                            timeout_seconds=int(sandbox.timeout_seconds),
+                            emit=emit,
+                            scm_markers={},
+                            request_id=request_id,
+                            bug_id=bug_id,
+                            mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
+                        )
+                    except Exception as exc:
+                        combined_stdout += (
+                            f"\n=== step {step_id} ===\nexec error: {exc}\n"
+                        )
+                        return _result(
+                            success=False,
+                            exit_code=98,
+                            stdout=combined_stdout,
+                            stderr=stderr,
+                            start=start,
+                            error_type="evaluator_step_exec_failed",
+                            error_message=f"Plan step {step_id} exec failed.",
+                            failed_step_id=step_id,
+                        )
+                    combined_stdout += f"\n{'=' * 40}\n=== step: {step_id} ===\n{chunk}"
+                    if code != 0:
+                        return _result(
+                            success=False,
+                            exit_code=code,
+                            stdout=combined_stdout,
+                            stderr=stderr,
+                            start=start,
+                            error_type="test_command_failed",
+                            error_message=f"Plan step {step_id} exited {code}.",
+                            failed_step_id=step_id,
+                        )
                 return _result(
-                    success=overall_success,
-                    exit_code=0 if overall_success else (first_fail.exit_code if first_fail else -1),
+                    success=True,
+                    exit_code=0,
                     stdout=combined_stdout,
                     stderr=stderr,
                     start=start,
-                    error_type=(
-                        None
-                        if overall_success
-                        else (first_fail.error_type if first_fail else "test_command_failed")
-                    ),
-                    error_message=(
-                        None
-                        if overall_success
-                        else f"Failed stacks: {', '.join(failing.keys())}"
-                    ),
                 )
 
-            finally:
-                # Job container is removed in the queue worker after GitHub draft PR + PR
-                # comment (`remove_job_sandbox_containers`); keep it running through reporting.
-                pass
+            # ── Stack detection after patch ────────────────────────────────
+            stacks = detect_all_stacks(repo_root)
+            if not stacks:
+                return _result(
+                    success=False,
+                    exit_code=99,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type="unknown_stack",
+                    error_message="Could not detect tech stack after patch apply.",
+                )
+
+            emit(
+                {
+                    "message": "stacks: detected "
+                    + str(len(stacks))
+                    + " stack(s): "
+                    + ", ".join(_stack_label(s) for s in stacks),
+                }
+            )
+
+            # Deterministic mode (codesense_det): do not infer per-stack test
+            # commands via LLM. We use explicit `codesense.yaml.testing.command`
+            # when present, otherwise stack detector defaults.
+            llm_cmds = None
+
+            # ── Per stack: log resolved command, then exec tests in job container ─
+            per_stack_results: dict[str, SandboxExecutionResult] = {}
+            for stack in stacks:
+                label = _stack_label(stack)
+                llm_tc = llm_cmds.get(label) if llm_cmds else None
+                full_cmd, cmd_source = _resolve_stack_full_command(
+                    stack,
+                    merged_codesense,
+                    raw_codesense,
+                    test_command,
+                    llm_tc,
+                )
+                emit({"message": f"commands: {label} ({cmd_source}) -> {full_cmd}"})
+                emit({"message": f"tests: starting {label}."})
+                per_stack_results[label] = _run_container_for_stack(
+                    stack,
+                    repo_root,
+                    merged_codesense,
+                    raw_codesense,
+                    test_command,
+                    llm_tc,
+                    request_id,
+                    bug_id,
+                    repo_full_name,
+                    job_container=job_container,
+                    emit_event=emit,
+                    exec_mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
+                )
+                emit(
+                    {
+                        "message": f"tests: finished {label} (success={per_stack_results[label].success}, exit_code={per_stack_results[label].exit_code})."
+                    }
+                )
+
+            # ── Aggregate ───────────────────────────────────────────────
+            overall_success = all(r.success for r in per_stack_results.values())
+            combined_stdout = stdout
+            for label, r in per_stack_results.items():
+                combined_stdout += (
+                    f"\n{'=' * 60}\n=== {label} ===\n{'=' * 60}\n{r.stdout}"
+                )
+
+            failing = {lbl: r for lbl, r in per_stack_results.items() if not r.success}
+            first_fail = next(iter(failing.values()), None)
+
+            return _result(
+                success=overall_success,
+                exit_code=0 if overall_success else (first_fail.exit_code if first_fail else -1),
+                stdout=combined_stdout,
+                stderr=stderr,
+                start=start,
+                error_type=(
+                    None
+                    if overall_success
+                    else (first_fail.error_type if first_fail else "test_command_failed")
+                ),
+                error_message=(
+                    None
+                    if overall_success
+                    else f"Failed stacks: {', '.join(failing.keys())}"
+                ),
+            )
 
         finally:
             if docker_client is not None:
@@ -1047,6 +1190,7 @@ async def execute_patch_in_sandbox(
     test_command: str,
     sandbox: SandboxConfig,
     github_token: str | None,
+    llm_plan_steps: list[tuple[str, str]] | None = None,
 ) -> SandboxExecutionResult:
     # Stream fine-grained evaluator timeline via SSE by bridging sync docker
     # work (runs in a worker thread) -> async SSE emitter.
@@ -1170,6 +1314,7 @@ async def execute_patch_in_sandbox(
             head_sha=checkout.head_sha,
             github_token=github_token,
             emit_event=emit_event,
+            llm_plan_steps=llm_plan_steps,
         )
 
         logger.info(
