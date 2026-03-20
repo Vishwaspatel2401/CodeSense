@@ -9,11 +9,13 @@ services:
   codesense:
     build: .
     container_name: codesense-local
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --workers 1
     ports:
       - "8000:8000"
     env_file:
       - .env
     volumes:
+      - ./:/app
       - /var/run/docker.sock:/var/run/docker.sock
       - ./logs:/app/logs
       # Persist job history JSON across container restarts
