@@ -1,23 +1,28 @@
 import type { StreamEventPayload } from "@/types";
+import { EmptyState } from "@/components/ui/EmptyState";
+import { Container } from "lucide-react";
 
 export function DockerLogs({ events }: { events: StreamEventPayload[] }) {
   const logs = events.filter((e) => e.event_type === "sandbox_log");
 
   if (logs.length === 0) {
     return (
-      <p className="text-slate-500 text-sm">
-        Evaluator Docker output will appear here when tests run.
-      </p>
+      <EmptyState
+        icon={<Container className="h-8 w-8 opacity-40" />}
+        title="No Docker output yet"
+        description="Evaluator sandbox logs appear here when tests run."
+        className="border-surface-border/60 py-8"
+      />
     );
   }
 
   return (
-    <div className="space-y-4 max-h-96 overflow-y-auto">
+    <div className="max-h-[min(28rem,55vh)] space-y-3 overflow-y-auto pr-1">
       {logs.map((e, i) => {
         const d = e.data;
         const success = d.success === true;
         return (
-          <div
+          <article
             key={`${e.timestamp}-${i}`}
             className={`rounded-lg border p-3 text-xs font-mono ${
               success
@@ -25,29 +30,45 @@ export function DockerLogs({ events }: { events: StreamEventPayload[] }) {
                 : "border-red-500/30 bg-red-500/5"
             }`}
           >
-            <div className="flex flex-wrap gap-2 text-slate-400 mb-2">
-              <span>{success ? "PASS" : "FAIL"}</span>
+            <div className="mb-2 flex flex-wrap gap-2 text-slate-400">
+              <span className="font-semibold text-slate-300">
+                {success ? "PASS" : "FAIL"}
+              </span>
               {typeof d.exit_code === "number" && (
                 <span>exit {d.exit_code}</span>
               )}
               {typeof d.duration_ms === "number" && (
-                <span>{Math.round(d.duration_ms)} ms</span>
+                <span>{Math.round(d.duration_ms as number)} ms</span>
               )}
               {typeof d.error_type === "string" && (
                 <span className="text-amber-400">{d.error_type}</span>
               )}
             </div>
             {typeof d.stdout === "string" && d.stdout.length > 0 && (
-              <pre className="text-slate-300 whitespace-pre-wrap break-words mb-2">
-                stdout:\n{d.stdout}
-              </pre>
+              <details className="mb-2 group/std">
+                <summary className="cursor-pointer list-none text-slate-500 hover:text-slate-300 [&::-webkit-details-marker]:hidden">
+                  <span className="text-slate-400 underline decoration-slate-600 underline-offset-2 group-open/std:text-accent">
+                    stdout ({d.stdout.length} chars)
+                  </span>
+                </summary>
+                <pre className="mt-2 max-h-[min(32rem,70vh)] overflow-auto whitespace-pre-wrap break-words text-slate-300 [overflow-wrap:anywhere]">
+                  {d.stdout}
+                </pre>
+              </details>
             )}
             {typeof d.stderr === "string" && d.stderr.length > 0 && (
-              <pre className="text-red-300/90 whitespace-pre-wrap break-words">
-                stderr:\n{d.stderr}
-              </pre>
+              <details className="group/err">
+                <summary className="cursor-pointer list-none text-slate-500 hover:text-slate-300 [&::-webkit-details-marker]:hidden">
+                  <span className="text-red-400/90 underline decoration-red-500/40 underline-offset-2 group-open/err:text-red-300">
+                    stderr ({d.stderr.length} chars)
+                  </span>
+                </summary>
+                <pre className="mt-2 max-h-[min(32rem,70vh)] overflow-auto whitespace-pre-wrap break-words text-red-300/90 [overflow-wrap:anywhere]">
+                  {d.stderr}
+                </pre>
+              </details>
             )}
-          </div>
+          </article>
         );
       })}
     </div>

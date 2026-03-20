@@ -22,7 +22,7 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
         state.request_id,
         "hunter",
         "thinking",
-        data={"message": "Resolving GitHub token and fetching PR changed files…"},
+        data={"message": "Resolving GitHub token and fetching PR changed files."},
     )
 
     logger.info(
@@ -88,6 +88,15 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 },
             },
         )
+        await record_event(
+            state.request_id,
+            "hunter",
+            "output",
+            data={
+                "message": "Target dossier (no changed files from GitHub).",
+                "dossier": state.target_dossier.model_dump(mode="json"),
+            },
+        )
         return state
 
     primary = changed_files[0]
@@ -123,7 +132,7 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             state.request_id,
             "hunter",
             "thinking",
-            data={"message": "Calling LLM to refine primary file, context, and risk…"},
+            data={"message": "Calling LLM to refine primary file, context, and risk."},
         )
         diff_for_prompt = state.pr_diff
         if len(diff_for_prompt) > settings.max_prompt_pr_diff:
@@ -145,6 +154,16 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 timeout_seconds=60,
                 max_tokens=2048,
                 temperature=0.1,
+            )
+            cap = settings.stream_log_max_chars
+            await record_event(
+                state.request_id,
+                "hunter",
+                "thinking",
+                data={
+                    "message": "OpenRouter raw reply (before JSON parse)",
+                    "raw_openrouter_reply": raw[:cap],
+                },
             )
             start, end = raw.find("{"), raw.rfind("}")
             if start == -1 or end <= start:
@@ -196,6 +215,15 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 "risk_level": state.target_dossier.risk_level,
                 "pr_diff_len": len(state.pr_diff or ""),
             },
+        },
+    )
+    await record_event(
+        state.request_id,
+        "hunter",
+        "output",
+        data={
+            "message": "Target dossier (final).",
+            "dossier": state.target_dossier.model_dump(mode="json"),
         },
     )
     return state

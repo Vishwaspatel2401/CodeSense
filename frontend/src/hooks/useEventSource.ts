@@ -31,7 +31,11 @@ export function useJobEventStream(requestId: string | null) {
     es.onmessage = (e) => {
       try {
         const payload = JSON.parse(e.data) as StreamEventPayload;
-        setEvents((prev) => [...prev, payload]);
+        setEvents((prev) => {
+          const next = [...prev, payload];
+          const cap = 400;
+          return next.length > cap ? next.slice(-cap) : next;
+        });
       } catch {
         /* ignore */
       }

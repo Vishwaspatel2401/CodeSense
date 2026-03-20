@@ -46,6 +46,12 @@ class Settings(BaseSettings):
         alias="JOB_STORAGE_PATH",
         description="JSON file for persisted job history (POC).",
     )
+    stream_log_max_chars: int = Field(
+        default=500_000,
+        ge=12_000,
+        alias="STREAM_LOG_MAX_CHARS",
+        description="Max characters of sandbox stdout/stderr kept for API/SSE (raised for full UI logs).",
+    )
 
     model_config = SettingsConfigDict(
         env_file=".env",

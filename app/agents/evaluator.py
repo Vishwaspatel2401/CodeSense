@@ -11,13 +11,11 @@ from app.services.docker_executor import execute_patch_in_sandbox
 
 logger = logging.getLogger("codesense.evaluator")
 
-_LOG_CAP = 12_000
-
-
-def _truncate_log(text: str, cap: int = _LOG_CAP) -> str:
-    if len(text) <= cap:
+def _truncate_log(text: str, cap: int | None = None) -> str:
+    limit = cap if cap is not None else settings.stream_log_max_chars
+    if len(text) <= limit:
         return text
-    return text[: cap - 20] + "\n…<truncated>"
+    return text[: limit - 24] + "\n...<truncated>"
 
 
 def _is_patch_contract_valid(patch_content: str) -> bool:
@@ -54,7 +52,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         "evaluator",
         "thinking",
         data={
-            "message": "Validating patch and preparing Docker sandbox run…",
+            "message": "Validating patch and preparing Docker sandbox run.",
             "attempt": state.attempt_count,
         },
     )
@@ -138,7 +136,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         "evaluator",
         "thinking",
         data={
-            "message": "Running clone + patch apply + tests (Docker; optional LLM on repo YAML)…",
+            "message": "Running clone + patch apply + tests (Docker; optional LLM on repo YAML).",
         },
     )
 
@@ -239,6 +237,15 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 timeout_seconds=60,
                 max_tokens=1500,
                 temperature=0.1,
+            )
+            await record_event(
+                state.request_id,
+                "evaluator",
+                "thinking",
+                data={
+                    "message": "OpenRouter failure summary (for Coder retry)",
+                    "openrouter_failure_summary": _truncate_log(llm_summary or ""),
+                },
             )
         except LLMClientError:
             logger.warning(

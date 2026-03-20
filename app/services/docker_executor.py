@@ -48,10 +48,11 @@ class SandboxExecutionResult:
     error_classification: str | None = None
 
 
-def _truncate(text: str, *, limit: int = 12000) -> str:
-    if len(text) <= limit:
+def _truncate(text: str, *, limit: int | None = None) -> str:
+    cap = limit if limit is not None else settings.stream_log_max_chars
+    if len(text) <= cap:
         return text
-    return text[: limit - 15] + "\n...<truncated>"
+    return text[: cap - 24] + "\n...<truncated>"
 
 
 def _auth_clone_url(clone_url: str, token: str | None) -> str:

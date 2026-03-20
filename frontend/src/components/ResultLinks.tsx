@@ -4,25 +4,24 @@ import type { JobSummary } from "@/types";
 export function ResultLinks({ job }: { job: JobSummary | null }) {
   if (!job) return null;
 
-  const done =
-    job.status === "completed" || job.status === "failed";
+  const done = job.status === "completed" || job.status === "failed";
   if (!done && !job.draft_pr_url && !job.comment_url) {
     return (
-      <p className="text-slate-500 text-sm">
+      <p className="text-sm text-slate-500">
         GitHub links appear after reporting finishes.
       </p>
     );
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {job.workflow_success === true && (
-        <p className="text-emerald-400 text-sm font-medium">
+        <p className="text-sm font-medium text-emerald-400">
           Evaluator passed — draft PR and PR comment were attempted.
         </p>
       )}
       {job.workflow_success === false && job.status === "completed" && (
-        <p className="text-amber-400 text-sm">
+        <p className="text-sm text-amber-400">
           Workflow finished without PASS (check evaluator logs and final
           status).
         </p>
@@ -34,9 +33,9 @@ export function ResultLinks({ job }: { job: JobSummary | null }) {
               href={job.draft_pr_url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 text-accent hover:underline"
+              className="focus-ring inline-flex items-center gap-2 rounded-md text-accent hover:underline"
             >
-              <ExternalLink className="w-4 h-4" />
+              <ExternalLink className="h-4 w-4 shrink-0" aria-hidden />
               Draft PR
             </a>
           </li>
@@ -47,21 +46,23 @@ export function ResultLinks({ job }: { job: JobSummary | null }) {
               href={job.comment_url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 text-accent hover:underline"
+              className="focus-ring inline-flex items-center gap-2 rounded-md text-accent hover:underline"
             >
-              <ExternalLink className="w-4 h-4" />
+              <ExternalLink className="h-4 w-4 shrink-0" aria-hidden />
               Summary comment on original PR
             </a>
           </li>
         )}
         {!job.draft_pr_url && !job.comment_url && done && (
-          <li className="text-slate-500 text-sm">
+          <li className="text-sm text-slate-500">
             No GitHub URLs recorded (token/permissions or early failure).
           </li>
         )}
       </ul>
       {job.pr_comment_posted === false && done && (
-        <p className="text-xs text-red-400">Comment was not posted.</p>
+        <p className="text-xs text-red-400" role="status">
+          Comment was not posted.
+        </p>
       )}
     </div>
   );
