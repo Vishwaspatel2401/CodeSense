@@ -7,8 +7,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from app.events import record_event
 from app.graph.workflow import build_initial_state, run_workflow
 from app.services.pr_reporter import report_workflow_result
+from app.store import job_store
 
 
 @dataclass(slots=True)
@@ -63,6 +65,18 @@ class InMemoryJobQueue:
             )
 
             try:
+                await record_event(
+                    job.request_id,
+                    "workflow",
+                    "job_started",
+                    data={},
+                )
+                job_store.update(
+                    job.request_id,
+                    status="running",
+                    current_stage="starting",
+                )
+
                 initial_state = build_initial_state(
                     request_id=job.request_id,
                     event_name=job.event_name,
@@ -70,8 +84,43 @@ class InMemoryJobQueue:
                     installation_id=job.installation_id,
                 )
                 result = await run_workflow(initial_state)
-                report_posted = await report_workflow_result(result.state)
+
+                await record_event(
+                    job.request_id,
+                    "reporter",
+                    "stage_start",
+                    data={"message": "Reporting to GitHub (draft PR + PR comment)…"},
+                )
+                report = await report_workflow_result(result.state)
+
                 duration_ms = round((time.perf_counter() - start) * 1000, 2)
+
+                job_store.update(
+                    job.request_id,
+                    status="completed",
+                    current_stage="done",
+                    final_status=result.state.final_status,
+                    state=result.state.model_copy(deep=True),
+                    draft_pr_url=report.draft_pr_url,
+                    comment_url=report.comment_html_url,
+                    workflow_success=result.success,
+                    pr_comment_posted=report.comment_posted,
+                )
+
+                await record_event(
+                    job.request_id,
+                    "workflow",
+                    "job_complete",
+                    data={
+                        "success": result.success,
+                        "final_status": result.state.final_status,
+                        "duration_ms": duration_ms,
+                        "draft_pr_url": report.draft_pr_url,
+                        "comment_url": report.comment_html_url,
+                        "pr_comment_posted": report.comment_posted,
+                    },
+                )
+
                 self._logger.info(
                     "Job finished",
                     extra={
@@ -81,7 +130,7 @@ class InMemoryJobQueue:
                         "status": "success" if result.success else "failed",
                         "duration_ms": duration_ms,
                         "data": {
-                            "pr_comment_posted": report_posted,
+                            "pr_comment_posted": report.comment_posted,
                             "final_status": result.state.final_status,
                             "stage_timings": result.state.stage_timings,
                         },
@@ -89,6 +138,18 @@ class InMemoryJobQueue:
                 )
             except Exception as exc:  # pragma: no cover - defensive logging
                 duration_ms = round((time.perf_counter() - start) * 1000, 2)
+                job_store.update(
+                    job.request_id,
+                    status="failed",
+                    current_stage="done",
+                    error_message=str(exc),
+                )
+                await record_event(
+                    job.request_id,
+                    "workflow",
+                    "job_failed",
+                    data={"error": str(exc), "duration_ms": duration_ms},
+                )
                 self._logger.exception(
                     "Job failed",
                     extra={

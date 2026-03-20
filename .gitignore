@@ -39,3 +39,11 @@ tests/
 
 # Docker
 docker-compose.override.yml
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Persisted job store (may contain repo URLs / tokens in payloads)
+assets/storage.json
+assets/storage.json.tmp

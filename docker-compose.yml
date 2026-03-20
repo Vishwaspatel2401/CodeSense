@@ -1,0 +1,30 @@
+# Local dev — API + dashboard (nginx proxies /api and /events to the API container).
+# Usage: copy .env.example → .env, fill secrets, then:
+#   docker compose up --build
+#
+# - API:     http://127.0.0.1:8000  (webhooks / ngrok should target this port)
+# - UI:      http://127.0.0.1:8080  (static build; proxies API to codesense:8000)
+#
+services:
+  codesense:
+    build: .
+    container_name: codesense-local
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./logs:/app/logs
+      # Persist job history JSON across container restarts
+      - ./assets:/app/assets
+
+  codesense-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: codesense-frontend-local
+    ports:
+      - "8080:80"
+    depends_on:
+      - codesense

@@ -7,8 +7,6 @@
 #   (one per detected tech stack) on the host Docker daemon — no DinD needed.
 # ──────────────────────────────────────────────────────────────────────────────
 
-version: "3.9"
-
 services:
   codesense:
     image: gcr.io/${GCP_PROJECT_ID}/codesense:latest
@@ -32,6 +30,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       # Persistent log storage (survives container restarts)
       - codesense_logs:/app/logs
+      # Job store (JSON) — bind mount from repo tree on the VM
+      - ./assets:/app/assets
 
     # Healthcheck — GCE's uptime checks and docker-compose will use this
     healthcheck:
@@ -46,6 +46,18 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
+
+  codesense-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: gcr.io/${GCP_PROJECT_ID}/codesense-frontend:latest
+    container_name: codesense-frontend
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - codesense
 
 volumes:
   codesense_logs:

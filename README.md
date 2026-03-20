@@ -1,16 +1,16 @@
 # CodeSense
 
-## POC Quickstart (Webhook Hello World)
+## POC Quickstart
 
-This repository now includes a minimal FastAPI webhook service for the first POC milestone.
+FastAPI webhook (`/webhook/github`), Hunter → Coder → Evaluator workflow, optional React dashboard, and JSON job persistence under `assets/` (see `.gitignore`).
 
 ### Host prerequisites
 
-- Docker Engine installed and running (`docker info` succeeds).
-- User has permission to access Docker daemon.
-- GitHub Personal Access Token (classic) configured in `.env` for PR file reads/comments/branch and draft PR creation.
+- **Docker Desktop** (or Docker Engine) running — required for the **evaluator** (test containers) and for **`docker compose`** below.
+- **GitHub Personal Access Token (classic)** in `.env` for PR reads, comments, branches, and draft PRs.
+- **Node.js 18+** if you use the dashboard (`frontend/`).
 
-### 1. Install dependencies
+### 1. Install Python dependencies (optional if you only use Docker for the API)
 
 ```bash
 python -m venv .venv
@@ -24,62 +24,74 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Set `GITHUB_TOKEN` in `.env` before running webhook flows against real repositories.
+Set `GITHUB_TOKEN`. Add `OPENROUTER_API_KEY` if you want LLM-backed Hunter/Coder/Evaluator paths.
 
-Token details (important):
+Token details:
 
-- Use a **GitHub Personal Access Token (classic)**, not a fine-grained token.
-- Create it at: GitHub -> Settings -> Developer settings -> Personal access tokens -> Tokens (classic).
-- Required scopes:
-  - `repo` for private repositories.
-  - `public_repo` is sufficient only if you will access public repositories only.
-- Keep this token server-side only; do not expose it in client code or logs.
+- Use a **classic** PAT (not fine-grained) unless you adapt the integration.
+- Scopes: `repo` (private) or `public_repo` (public only).
+- Never commit `.env` or paste tokens in issues/chat.
 
-### 3. Run FastAPI locally
+### 3. Run the API
+
+**Option A — Docker (recommended, matches production socket + volumes):**
+
+```bash
+docker compose up --build
+```
+
+Uses [`docker-compose.yml`](docker-compose.yml):
+
+- **API:** **http://127.0.0.1:8000** (use this URL for **ngrok** / GitHub webhooks).
+- **Dashboard:** **http://127.0.0.1:8080** (nginx-built SPA; proxies `/api` and `/events` to the API container).
+- `./assets` → `/app/assets` for [`assets/storage.json`](assets/) job persistence; Docker socket mounted for the evaluator.
+
+**Option B — Uvicorn on the host:**
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-### 4. Verify local endpoints
+### 4. Dashboard
+
+If you use **Docker Compose** (above), open **http://127.0.0.1:8080** — no separate step.
+
+**Optional — Vite dev server** (hot reload while editing React):
+
+```bash
+cd frontend && npm install && npm run dev
+```
+
+Open **http://127.0.0.1:5173** — Vite proxies `/api` and `/events` to **http://127.0.0.1:8000**.
+
+### 5. Health check
 
 ```bash
 curl http://localhost:8000/health
 ```
 
-### 5. Expose to GitHub with a tunnel
+### 6. Expose to GitHub (ngrok)
 
 ```bash
 ngrok http 8000
 ```
 
-Use the HTTPS URL from ngrok as your webhook URL:
+Webhook URL:
 
 `https://<ngrok-id>.ngrok-free.app/webhook/github`
 
-### 6. Configure GitHub webhook
+### 7. GitHub webhook
 
-- Repo Settings -> Webhooks -> Add webhook
-- Content type: `application/json`
-- Event: `Issue comments`
-- URL: ngrok endpoint above
+- Repo **Settings → Webhooks → Add webhook**
+- **Content type:** `application/json`
+- **Events:** *Issue comments* (or a wider set; non-matching events are ignored)
+- **URL:** ngrok URL above
 
-### 7. Trigger it from a PR comment
+### 8. Trigger
 
-Comment on a Pull Request with:
+Comment on a **pull request** with **`@CodeSense`** in the body (case-insensitive).
 
-`@CodeSense hello`
-
-The webhook response returns a hello-world style acceptance payload when:
-
-- event is `issue_comment`
-- comment belongs to a PR
-- body contains `@CodeSense`
-
-Evaluator runtime note:
-
-- Sandbox execution is implemented via the native Python Docker SDK (`docker` package).
-- Current `codesense.yaml` test command disables pytest cache/bytecode writes for stable cleanup on mounted temp workspaces.
+Evaluator note: sandbox runs use the **Python Docker SDK** against the host daemon (`docker` package, socket mount in compose).
 
 ## The Architectural Pillars
 
