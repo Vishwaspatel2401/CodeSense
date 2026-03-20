@@ -9,10 +9,10 @@
 # Or set GCP_PROJECT_ID in the environment beforehand.
 #
 # What it does:
-#   1. Reads GITHUB_TOKEN and MODEL_NAME from GCP Secret Manager
+#   1. Reads secrets from GCP Secret Manager
 #   2. Authenticates Docker with Google Container Registry (GCR)
-#   3. Pulls the latest CodeSense image
-#   4. Restarts the container with the new image
+#   3. Pulls the latest CodeSense backend + frontend images
+#   4. Restarts the containers with the new images
 # =============================================================================
 set -euo pipefail
 
@@ -34,6 +34,12 @@ GITHUB_TOKEN=$(gcloud secrets versions access latest \
   --secret="GITHUB_TOKEN" \
   --project="${GCP_PROJECT_ID}")
 
+export OPENROUTER_API_KEY
+OPENROUTER_API_KEY=$(gcloud secrets versions access latest \
+  --secret="OPENROUTER_API_KEY" \
+  --project="${GCP_PROJECT_ID}" 2>/dev/null \
+  || echo "")   # optional — fall back to empty
+
 export MODEL_NAME
 MODEL_NAME=$(gcloud secrets versions access latest \
   --secret="MODEL_NAME" \
@@ -54,16 +60,19 @@ GITHUB_APP_PRIVATE_KEY=$(gcloud secrets versions access latest \
 
 export GCP_PROJECT_ID
 
-# ── Authenticate Docker with GCR ──────────────────────────────────────────────
-echo "=== Authenticating Docker with GCR ==="
-gcloud auth configure-docker --quiet
+# ── Authenticate Docker with Artifact Registry ────────────────────────────────
+echo "=== Authenticating Docker with Artifact Registry ==="
+gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
 
-# ── Pull latest image ─────────────────────────────────────────────────────────
-IMAGE="gcr.io/${GCP_PROJECT_ID}/codesense:latest"
-echo "=== Pulling ${IMAGE} ==="
-docker pull "${IMAGE}"
+# ── Pull latest images ────────────────────────────────────────────────────────
+BACKEND_IMAGE="us-central1-docker.pkg.dev/${GCP_PROJECT_ID}/codesense/backend:latest"
+FRONTEND_IMAGE="us-central1-docker.pkg.dev/${GCP_PROJECT_ID}/codesense/frontend:latest"
+echo "=== Pulling ${BACKEND_IMAGE} ==="
+docker pull "${BACKEND_IMAGE}"
+echo "=== Pulling ${FRONTEND_IMAGE} ==="
+docker pull "${FRONTEND_IMAGE}"
 
-# ── (Re)start container ───────────────────────────────────────────────────────
+# ── (Re)start containers ──────────────────────────────────────────────────────
 COMPOSE_FILE="$(dirname "$0")/../docker-compose.prod.yml"
 echo "=== Starting CodeSense ==="
 docker-compose -f "${COMPOSE_FILE}" up -d --force-recreate
@@ -75,8 +84,9 @@ if curl -sf http://localhost:8000/health > /dev/null; then
   echo ""
   echo "======================================================"
   echo " CodeSense is running!"
-  echo " Health: http://localhost:8000/health"
-  echo " Logs:   docker logs -f codesense"
+  echo " Backend:  http://localhost:8000/health"
+  echo " Frontend: http://localhost:8080"
+  echo " Logs:     docker logs -f codesense"
   echo "======================================================"
 else
   echo "WARNING: Health check failed — check logs:"

@@ -40,10 +40,14 @@ tests/
 # Docker
 docker-compose.override.yml
 
-# Frontend
+# Runtime job store (generated at runtime, not source code)
+assets/
+
+# Frontend build artifacts and dependencies
+node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/.vite/
 
-# Persisted job store (may contain repo URLs / tokens in payloads)
-assets/storage.json
-assets/storage.json.tmp
+# Scripts (may contain API keys / smoke tests)
+scripts/
