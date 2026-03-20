@@ -9,7 +9,7 @@
 
 services:
   codesense:
-    image: gcr.io/${GCP_PROJECT_ID}/codesense:latest
+    image: us-central1-docker.pkg.dev/${GCP_PROJECT_ID}/codesense/backend:latest
     container_name: codesense
     restart: unless-stopped
 
@@ -21,6 +21,7 @@ services:
       - LOG_LEVEL=INFO
       # Injected by deploy/start.sh from GCP Secret Manager — never hardcode here
       - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
       - MODEL_NAME=${MODEL_NAME}
       - GITHUB_APP_ID=${GITHUB_APP_ID}
       - GITHUB_APP_PRIVATE_KEY=${GITHUB_APP_PRIVATE_KEY}
