@@ -107,7 +107,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
-    # Test command is now resolved dynamically by stack_detector inside the sandbox.
+    # Sandbox resolves test commands (patch → LLM on repo YAML if configured → codesense.yaml → stack detector).
     # We only reject if the command is completely empty.
     if not patch.test_command_to_run or not patch.test_command_to_run.strip():
         state.final_status = "FAIL"
@@ -138,7 +138,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         "evaluator",
         "thinking",
         data={
-            "message": "Running clone + git apply + stack tests in containers…",
+            "message": "Running clone + patch apply + tests (Docker; optional LLM on repo YAML)…",
         },
     )
 
