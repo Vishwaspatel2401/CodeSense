@@ -26,6 +26,10 @@ cp .env.example .env
 
 Set `GITHUB_TOKEN`. Add `OPENROUTER_API_KEY` if you want LLM-backed Hunter/Coder/Evaluator paths.
 
+Optional observability flag:
+
+- `AGENT_IO_LOG_ENABLED=true` writes human-readable Hunter/Coder/Evaluator inputs+outputs to `logs/agent_io.log` (override via `AGENT_IO_LOG_FILE`).
+
 Token details:
 
 - Use a **classic** PAT (not fine-grained) unless you adapt the integration.
