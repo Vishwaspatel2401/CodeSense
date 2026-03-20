@@ -96,26 +96,30 @@ async def _llm_sandbox_run_plan(
     if len(diff) > room:
         diff = diff[: room - 24] + "\n...<truncated>\n"
 
-    ctx = json.dumps(_workflow_context(state), indent=2)[:10_000]
+    ctx = json.dumps(_workflow_context(state), separators=(",", ":"))[:10_000]
     user = (
-        f"Docker image (fixed): {sandbox.image}\n"
-        f"Default test_command hint: {test_command!r}\n"
-        f"Optional setup_command from CodeSense host config: {sandbox.setup_command!r}\n\n"
+        f"Docker image: {sandbox.image}\n"
+        f"test_command hint: {test_command!r}\n"
+        f"setup_command (host config): {sandbox.setup_command!r}\n\n"
         f"Workflow context:\n{ctx}\n\n"
-        f"PR head file bundle (exact paths for the coding agent; sandbox runs on patched tree):\n{bundle}\n\n"
-        f"GitHub PR file patches or path list:\n{diff}\n\n"
+        f"PR head file bundle (paths the coder used; tree is patched):\n{bundle}\n\n"
+        f"GitHub PR diff / path list:\n{diff}\n\n"
+        "The repo at /workspace/repo is already checked out at PR HEAD and the coder's unified diff "
+        "has been applied (`git apply`). Output shell steps for setup/tests only — do not re-apply the patch.\n"
         'Reply JSON only: {"steps":[{"id":"setup","run":"..."},{"id":"test","run":"..."}],"rationale":"..."}\n'
-        "Each `run` runs under `set -e` with cwd /workspace/repo (patched PR head). "
-        f"Max {_MAX_PLAN_STEPS} steps; each run ≤ {_MAX_STEP_RUN} chars. "
-        "Include dependency/install steps before tests when needed."
+        f"Each `run`: `set -e`, cwd `/workspace/repo`. Max {_MAX_PLAN_STEPS} steps; "
+        f"each run ≤ {_MAX_STEP_RUN} chars. Run install/dependency steps before tests when needed.\n"
+        "Python: after `pip install -r requirements.txt` (and/or `pip install pytest`), use "
+        "`python -m pytest …` — not bare `pytest` — so tests run with the same interpreter pip used."
     )
     try:
         raw = await llm.complete_text(
             request_id=state.request_id,
             bug_id=state.bug_id,
             system_prompt=(
-                "You output ONLY JSON: steps (array of {id, run}) and rationale. "
-                "Shell runs in Linux Docker. No markdown."
+                "Output JSON only: `steps` (array of {id, run}) and `rationale`. "
+                "Shell runs Linux in Docker. For Python tests prefer `python -m pytest` after pip installs. "
+                "No markdown."
             ),
             user_prompt=user,
             timeout_seconds=120,
@@ -136,6 +140,32 @@ async def _llm_sandbox_run_plan(
     return [(s.id, s.run) for s in plan.steps]
 
 
+_CODER_PATCH_APPLY_CONTRACT = (
+    "The coding agent replies with a raw unified diff. CodeSense strips markdown fences, keeps from "
+    "the first `diff --git`, may promote a mistaken ` diff --git` to a real header, may resync `@@` "
+    "counts vs the hunk body, may rewrite bogus `--- /dev/null` adds using the head bundle, may fix "
+    "some trailing-whitespace mismatches, drops invalid file blocks, then runs `git apply --check` "
+    "and `git apply` in `/workspace/repo` on a clone at the PR **HEAD** commit (not the merge base). "
+    "Paths and `-`/context lines must still match that tree. The GitHub base→head PR excerpt is not "
+    "the apply baseline — do not tell the coder to copy context from it."
+)
+
+# What the evaluator LLM must NOT tell the coder (it cannot run git/read the repo itself).
+_EVALUATOR_CODER_INSTRUCTION_CONTRACT = (
+    "instructions_for_coder must match how the coding agent actually works:\n"
+    "- It does **not** fetch commits, clone, or `git show` — it only has the **Current file contents "
+    "at PR head** block (and PR excerpt for paths/intent) in its **next** CodeSense user prompt. "
+    "Tell it to take **every** `-` and context line from that block **verbatim** (including "
+    "**trailing spaces**).\n"
+    "- Do **not** say: fetch / checkout / read the file from GitHub / look at the commit — use wording "
+    "like: align the patch with the head snapshot CodeSense already puts in your prompt.\n"
+    "- If apply failed at line 1: common causes are extra trailing space on `-` lines, wrong "
+    "`--- /dev/null` for a file that already exists at HEAD, or copying context from the base→head "
+    "excerpt instead of the head bundle.\n"
+    "- Keep guidance concrete: which path, what likely mismatch, what to change in the unified diff."
+)
+
+
 async def _llm_failure_guidance(
     state: WorkflowState,
     patch: GitPatch,
@@ -148,20 +178,35 @@ async def _llm_failure_guidance(
 ) -> _FailureGuidePayload | None:
     tail = trace[-settings.max_prompt_stack :]
     step_note = f"failed_step_id={failed_step_id!r}\n" if failed_step_id else ""
+    preview_lines = patch.patch_content.splitlines()[:60]
+    patch_preview = _truncate_log("\n".join(preview_lines), cap=3800)
     user = (
         f"{step_note}exit_code={exit_code}\nerror_type={error_type!r}\n"
         f"test_command_hint={patch.test_command_to_run!r}\n\n"
-        f"Workflow:\n{json.dumps(_workflow_context(state), indent=2)[:8000]}\n\n"
+        f"{_CODER_PATCH_APPLY_CONTRACT}\n\n"
+        f"{_EVALUATOR_CODER_INSTRUCTION_CONTRACT}\n\n"
+        f"Unified diff after server normalization (first lines):\n{patch_preview}\n\n"
+        f"Workflow:\n{json.dumps(_workflow_context(state), separators=(',', ':'))[:8000]}\n\n"
         f"Log tail:\n{tail}\n\n"
         "Reply JSON only: "
-        '{"instructions_for_coder":"precise fix guidance","summary_for_coder":"one line"}\n'
-        "instructions_for_coder must be actionable (files, errors from log); no invention."
+        '{"instructions_for_coder":"…","summary_for_coder":"…"}\n'
+        "instructions_for_coder: actionable edits to the **next** unified diff only. The coder’s next "
+        "CodeSense user message includes **Current file contents at PR head** — instruct it to match "
+        "that snapshot verbatim (not generic fetch/checkout). Match paths, "
+        "verbatim `-`/context, `@@` counts, column-0 `diff --git`; cite log lines. Prefer patch/apply "
+        "errors over test noise. summary_for_coder: one line. No invented files or errors."
     )
     try:
         raw = await llm.complete_text(
             request_id=state.request_id,
             bug_id=state.bug_id,
-            system_prompt="You guide a patch-generating coding agent after CI failure. JSON only.",
+            system_prompt=(
+                "You guide a coding agent that outputs git unified diffs; `git apply` runs on PR HEAD "
+                "in CodeSense's sandbox. The agent cannot run git or fetch — it only sees a PR-head "
+                "file snapshot in its next prompt. Your instructions_for_coder must say how to fix the "
+                "diff (verbatim context, /dev/null, trailing spaces), not 'fetch the file from the commit'. "
+                "JSON only: instructions_for_coder, summary_for_coder."
+            ),
             user_prompt=user,
             timeout_seconds=90,
             max_tokens=2048,

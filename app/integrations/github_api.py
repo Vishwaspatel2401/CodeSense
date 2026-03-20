@@ -377,10 +377,12 @@ def _build_pr_head_file_bundle_sync(
         if used >= max_total:
             break
         room = max_total - used
-        if room < 120:
+        if room < 100:
             break
+        # No ``per_file_cap < 400`` early exit — that skipped later PR files (e.g. small
+        # ``some-file4.txt``) once budget got tight, so head bundle lacked paths the coder patches.
         per_file_cap = min(80_000, max(room - 80, 0))
-        if per_file_cap < 400:
+        if per_file_cap < 64:
             break
         text = _fetch_repo_file_text_at_ref_sync(
             repo_full_name=repo_full_name,

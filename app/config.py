@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class TestingConfig(BaseModel):
-    command: str = Field(default="pytest -q")
+    command: str = Field(default="python -m pytest -q")
 
 
 class SandboxConfig(BaseModel):

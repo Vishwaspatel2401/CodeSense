@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
 from app.agents import run_coder, run_evaluator, run_hunter
 from app.events import record_event
 from app.graph.state import WorkflowResult, WorkflowState
+from app.services.docker_executor import recycle_job_sandbox_after_failed_evaluator_attempt
 from app.store import job_store
 
 
@@ -132,6 +134,34 @@ async def run_workflow(state: WorkflowState) -> WorkflowResult:
 
         if state.final_status == "PASS":
             return WorkflowResult(state=state, success=True)
+
+        if state.attempt_count < state.max_attempts:
+            await record_event(
+                state.request_id,
+                "workflow",
+                "thinking",
+                data={
+                    "message": "Evaluator failed — recycling Docker job sandbox "
+                    "(restart + remove) before next attempt.",
+                    "attempt": state.attempt_count,
+                },
+            )
+            try:
+                await asyncio.to_thread(
+                    recycle_job_sandbox_after_failed_evaluator_attempt,
+                    state.request_id,
+                )
+            except Exception as exc:
+                await record_event(
+                    state.request_id,
+                    "workflow",
+                    "thinking",
+                    data={
+                        "message": "Job sandbox recycle failed (non-fatal); continuing retry.",
+                        "error": str(exc),
+                        "attempt": state.attempt_count,
+                    },
+                )
 
     state.final_status = "FAIL"
     return WorkflowResult(state=state, success=False)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -21,43 +22,314 @@ _HUNK_HEADER_PARSE_RE = re.compile(
 )
 
 CODER_SYSTEM_PROMPT = (
-    "You are a precise code-patching tool. Your reply is parsed by a machine, not a human.\n\n"
-    "OUTPUT CONTRACT — reply with ONLY a raw git unified diff (no markdown fences, no prose, "
-    "no file path list before/after). The first non-empty line MUST be "
-    "`diff --git a/<path> b/<path>`.\n\n"
-    "Each changed file block MUST contain, in order:\n"
-    "1) `diff --git a/<path> b/<path>` (same path spelling as in repo / bundle when given).\n"
-    "2) `--- a/<path>` and `+++ b/<path>` matching (1), or `/dev/null` only for true add/remove.\n"
-    "3) One or more hunks. Each hunk starts with EXACTLY: "
-    "`@@ -<old_start>,<old_len> +<new_start>,<new_len> @@` "
-    "where:\n"
-    "   • old_len = number of hunk lines whose first character is SPACE or '-' (not '+').\n"
-    "   • new_len = number of hunk lines whose first character is SPACE or '+' (not '-').\n"
-    "   • Lines starting with `\\` (e.g. no newline at EOF) do not increment those counts.\n"
-    "4) Every hunk body line MUST begin with ONE of: space, '+', '-' — never a bare empty line "
-    "(use a line containing only a single space for a blank source line).\n\n"
-    "Context lines ('-' removals) MUST match the PR HEAD file text exactly when the user message "
-    "includes 'Current file contents at PR head' (including spaces, punctuation, LF line breaks). "
-    "Use small, correct hunks; if unsure, include a few extra context lines that match the file.\n\n"
-    "Omit `index …` unless you copy it from a real `git diff`; it is optional."
+    "You are a precise patch tool; the reply is machine-parsed.\n"
+    "Output ONLY a raw git unified diff — no markdown fences, no prose, no file path list before/after. "
+    "First non-empty line: `diff --git a/<path> b/<path>` using the same path spelling as the repo / bundle.\n\n"
+    "Per changed file, in order: (1) `diff --git`, (2) `--- a/…` / `+++ b/…` matching (1) or "
+    "`--- /dev/null` / `+++ b/…` (or the reverse) only for paths that do **not** appear in the "
+    "PR-head file bundle; if the bundle already lists the file, use `--- a/<path>` / `+++ b/<path>` "
+    "and real `-`/context from that snapshot.\n"
+    "Then (3) one or more hunks.\n"
+    "Hunk header `@@ -old_start,old_len +new_start,new_len @@`: old_len = count of hunk lines whose "
+    "first character is SPACE or '-' (not '+'); new_len = count of lines starting with SPACE or '+' "
+    "(not '-'). Lines starting with `\\` (e.g. no newline at EOF) do not add to those counts.\n"
+    "Hunk body: each line begins with exactly one of space, '+', '-' — never a truly empty line "
+    "(for a blank source line use one space). Multi-file: finish each file block; every new file "
+    "must start at column 0 with `diff --git` (a space before `diff` merges the header into the prior "
+    "hunk and breaks the patch).\n\n"
+    "Remove lines (`-`) and context (leading space) must match the PR **HEAD** text in the user message "
+    "under 'Current file contents at PR head' exactly — punctuation, trailing spaces, LFs. "
+    "The GitHub base→head excerpt is pre-PR: do **not** copy '-' or context from it; use the "
+    "head bundle only. Prefer small hunks with extra matching context when unsure.\n\n"
+    "Processing (for your alignment, not your output): CodeSense keeps from the first `diff --git`, "
+    "strips trailing non-diff text, may fix a mistaken ` diff --git` line, may turn a bogus "
+    "`--- /dev/null` block into a real update when the head bundle already has that file, may "
+    "resync bad `@@` counts from the body, drops invalid sections, then runs `git apply` on a fresh "
+    "clone at PR **HEAD**. Omit `index …` unless copied from a real `git diff`."
 )
 
 CODER_USER_OUTPUT_SPEC = """\
-## Output format (required — entire assistant message)
+## Output (whole assistant message = the patch)
 
-Produce **one** unified diff only, from the first `diff --git` through the last hunk line.
-
-- No ``` fences, no commentary, no bullet lists outside the patch.
-- Hunk header counts **must** match the body: count `-` and ` ` lines for the left length;
-  count `+` and ` ` lines for the right length.
-- Do not insert blank lines inside a hunk; use a single-space line for an empty line of code.
+- Exactly one unified diff: from the first `diff --git` through the last hunk line.
+- No ``` fences, commentary, or lists outside the diff.
+- Left side of `@@` must match the body: count lines beginning with space or '-'; right side: space or '+'.
+- Do not insert blank lines inside a hunk; use a line that is only a single space for an empty source line.
+- The base→head PR excerpt is for **paths and intent only**; `-` and context lines must come **only**
+  from **Current file contents at PR head** (the large section above the test command).
+- Multi-file: complete one `diff --git` block before the next; each new `diff --git` starts at column 0.
+- Match the bundle **verbatim** (including trailing spaces) — mismatches cause `git apply` to fail at that line.
+- Do not use `--- /dev/null` for a path that already exists in the head bundle; patch as a normal update.
 
 ---
-
 """
 
 
-def _extract_unified_diff(raw: str) -> str | None:
+def _diff_body_line(line: str) -> bool:
+    if not line:
+        return False
+    c0 = line[0]
+    if c0 in " +":
+        return not line.startswith("+++ ")
+    if c0 == "-":
+        return not line.startswith("--- ")
+    if c0 == "\\":
+        return True
+    return c0 == " "
+
+
+def _parse_pr_head_bundle_files(bundle: str) -> dict[str, str]:
+    """Map relpath → file body from the hunter-built PR head bundle (skips truncated sections)."""
+    out: dict[str, str] = {}
+    if not bundle.strip():
+        return out
+    segments = re.split(r"(?m)^===== ", bundle.lstrip("\n"))
+    for seg in segments:
+        if not seg.strip():
+            continue
+        nl = seg.find("\n")
+        if nl == -1:
+            continue
+        header_line, body = seg[:nl], seg[nl + 1 :]
+        m = re.match(r"^(.+?) \(PR head", header_line)
+        if not m:
+            continue
+        path = m.group(1).strip()
+        if "...<truncated>" in body:
+            continue
+        out[path] = body
+    return out
+
+
+def _file_lines_for_diff(text: str) -> list[str]:
+    if not text:
+        return []
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+# Horizontal / stray CR trimming for “model added extra trailing space” repair.
+_WS_FIX_SUFFIX = " \t\r\x0b\x0c\u00a0"
+
+
+def _repair_section_removal_lines(
+    section: list[str], file_text: str | None
+) -> list[str]:
+    if file_text is None:
+        return section
+    file_lines = _file_lines_for_diff(file_text)
+    out: list[str] = []
+    i = 0
+    while i < len(section):
+        line = section[i]
+        stripped = line.rstrip("\n")
+        if line.startswith("@@") and _GIT_HUNK_HEADER_RE.match(stripped):
+            m = _HUNK_HEADER_PARSE_RE.match(stripped)
+            if not m:
+                out.append(line)
+                i += 1
+                continue
+            old_start = int(m.group(1))
+            old_len_raw = m.group(2)
+            old_len = int(old_len_raw) if old_len_raw else 1
+            out.append(line)
+            i += 1
+            if old_start == 0 and old_len == 0:
+                while i < len(section):
+                    L = section[i]
+                    if L.startswith("@@") and _GIT_HUNK_HEADER_RE.match(
+                        L.rstrip("\n")
+                    ):
+                        break
+                    if L.startswith("diff --git "):
+                        break
+                    out.append(L)
+                    i += 1
+                continue
+            old_idx = old_start - 1
+            while i < len(section):
+                L = section[i]
+                if L.startswith("@@") and _GIT_HUNK_HEADER_RE.match(L.rstrip("\n")):
+                    break
+                if L.startswith("diff --git "):
+                    break
+                if not _diff_body_line(L):
+                    out.append(L)
+                    i += 1
+                    continue
+                if L.startswith("\\"):
+                    out.append(L)
+                    i += 1
+                    continue
+                c0 = L[0]
+                if c0 in (" ", "-"):
+                    if 0 <= old_idx < len(file_lines):
+                        expected = file_lines[old_idx]
+                        payload = L[1:]
+                        exp_s = expected.rstrip(_WS_FIX_SUFFIX)
+                        pay_s = payload.rstrip(_WS_FIX_SUFFIX)
+                        if payload != expected and pay_s == exp_s and expected == exp_s:
+                            L = c0 + expected
+                    old_idx += 1
+                out.append(L)
+                i += 1
+            continue
+        out.append(line)
+        i += 1
+    return out
+
+
+def _plusplus_b_path(section: list[str]) -> str | None:
+    for line in section:
+        s = line.rstrip("\r\n")
+        if s.startswith("+++ b/"):
+            return s[6:].strip() or None
+    return None
+
+
+def _has_dev_null_source(section: list[str]) -> bool:
+    return any(line.rstrip("\r\n") == "--- /dev/null" for line in section)
+
+
+def _collect_plus_payloads_after_plusplus(section: list[str]) -> list[str] | None:
+    """Lines of intended file content from '+' hunk lines only; None if mixed with -/context."""
+    out: list[str] = []
+    after_plusplus = False
+    for line in section:
+        if line.startswith("+++ "):
+            after_plusplus = True
+            continue
+        if not after_plusplus:
+            continue
+        if line.startswith("diff --git "):
+            break
+        if line.startswith("@@"):
+            continue
+        if line.startswith("--- ") or line.startswith("+++ "):
+            continue
+        if line.startswith("\\"):
+            continue
+        if not line:
+            return None
+        c0 = line[0]
+        if c0 in " -":
+            return None
+        if c0 != "+" or line.startswith("+++"):
+            return None
+        out.append(line[1:])
+    return out if out else None
+
+
+def _rewrite_dev_null_section_using_bundle(
+    path: str, old_text: str, section: list[str]
+) -> list[str] | None:
+    """
+    Replace a spurious ``--- /dev/null`` block with a real ``--- a/`` / ``+++ b/`` diff
+    generated from PR head content → model's '+' lines.
+    """
+    new_lines = _collect_plus_payloads_after_plusplus(section)
+    if new_lines is None:
+        return None
+    old_l = _file_lines_for_diff(old_text)
+    chunk = "".join(
+        difflib.unified_diff(
+            old_l,
+            new_lines,
+            f"a/{path}",
+            f"b/{path}",
+            n=3,
+            lineterm="\n",
+        )
+    ).strip()
+    if not chunk:
+        if old_l == new_lines:
+            return []
+        return None
+    body = chunk.split("\n")
+    return [f"diff --git a/{path} b/{path}"] + body
+
+
+def _repair_dev_null_adds_using_bundle(
+    lines: list[str], files: dict[str, str]
+) -> list[str]:
+    if not files:
+        return lines
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.startswith("diff --git "):
+            out.append(line)
+            i += 1
+            continue
+        m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+        section: list[str] = [line]
+        i += 1
+        while i < len(lines) and not lines[i].startswith("diff --git "):
+            section.append(lines[i])
+            i += 1
+        if not m or m.group(1) != m.group(2):
+            out.extend(section)
+            continue
+        path = m.group(1)
+        if (
+            path in files
+            and _has_dev_null_source(section)
+            and _plusplus_b_path(section) == path
+        ):
+            rebuilt = _rewrite_dev_null_section_using_bundle(path, files[path], section)
+            if rebuilt is not None:
+                if rebuilt:
+                    logger.info(
+                        "Patch repair: rewrote /dev/null add as update",
+                        extra={"path": path, "stage": "coder_patch_repair"},
+                    )
+                    out.extend(rebuilt)
+                continue
+        out.extend(section)
+    return out
+
+
+def _repair_removal_lines_from_bundle(
+    lines: list[str], files: dict[str, str]
+) -> list[str]:
+    if not files:
+        return lines
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.startswith("diff --git "):
+            out.append(line)
+            i += 1
+            continue
+        m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+        section: list[str] = [line]
+        i += 1
+        while i < len(lines) and not lines[i].startswith("diff --git "):
+            section.append(lines[i])
+            i += 1
+        if not m or m.group(1) != m.group(2):
+            out.extend(section)
+            continue
+        path = m.group(1)
+        is_new = any(x.startswith("--- /dev/null") for x in section)
+        if is_new:
+            bundle_text: str | None = None
+        elif path in files:
+            bundle_text = files[path]
+        else:
+            bundle_text = None
+        out.extend(_repair_section_removal_lines(section, bundle_text))
+    return out
+
+
+def _extract_unified_diff(
+    raw: str, *, pr_head_bundle: str | None = None
+) -> str | None:
     """
     Normalize LLM output into something ``git apply`` accepts.
 
@@ -82,6 +354,12 @@ def _extract_unified_diff(raw: str) -> str | None:
     if start is None:
         return None
     lines = body_lines[start:]
+
+    # Models often paste the next file's header with a single leading space so it looks like a
+    # context line inside the previous hunk; ``git apply`` then mis-parses or targets wrong paths.
+    lines = [
+        line[1:] if line.startswith(" diff --git") else line for line in lines
+    ]
 
     def _unified_tail_ok(line: str) -> bool:
         if not line:
@@ -110,18 +388,6 @@ def _extract_unified_diff(raw: str) -> str | None:
 
     def _hunk_header_ok(line: str) -> bool:
         return bool(_GIT_HUNK_HEADER_RE.match(line.rstrip("\n")))
-
-    def _body_line(line: str) -> bool:
-        if not line:
-            return False
-        c0 = line[0]
-        if c0 in " +":
-            return not line.startswith("+++ ")
-        if c0 == "-":
-            return not line.startswith("--- ")
-        if c0 == "\\":
-            return True
-        return c0 == " "
 
     while lines and not _unified_tail_ok(lines[-1]):
         lines.pop()
@@ -153,7 +419,7 @@ def _extract_unified_diff(raw: str) -> str | None:
                 L = lines[j]
                 if L.startswith("diff --git ") or L.startswith("@@"):
                     break
-                if _body_line(L):
+                if _diff_body_line(L):
                     body_r.append(L)
                     j += 1
                     continue
@@ -207,7 +473,7 @@ def _extract_unified_diff(raw: str) -> str | None:
                 break
             if L.startswith("+++ ") and body_s:
                 break
-            if _body_line(L):
+            if _diff_body_line(L):
                 body_s.append(L)
                 j += 1
                 continue
@@ -228,6 +494,12 @@ def _extract_unified_diff(raw: str) -> str | None:
         synced.extend(body_s)
         i = j
     lines = synced
+
+    if pr_head_bundle and pr_head_bundle.strip():
+        bundle_files = _parse_pr_head_bundle_files(pr_head_bundle)
+        if bundle_files:
+            lines = _repair_dev_null_adds_using_bundle(lines, bundle_files)
+            lines = _repair_removal_lines_from_bundle(lines, bundle_files)
 
     sections: list[list[str]] = []
     cur: list[str] = []
@@ -250,7 +522,7 @@ def _extract_unified_diff(raw: str) -> str | None:
         if not any(_hunk_header_ok(x) for x in s):
             continue
         if not any(
-            ("Binary files " in x and " differ" in x) or _body_line(x) for x in s
+            ("Binary files " in x and " differ" in x) or _diff_body_line(x) for x in s
         ):
             continue
         kept.append(s)
@@ -411,16 +683,17 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
                     CODER_USER_OUTPUT_SPEC
                     + f"Bug dossier (JSON):\n{json.dumps(dossier.model_dump(), indent=2)}\n\n"
                     + (
-                        f"PR head SHA: {state.pr_head_sha or 'unknown'}\n\n"
-                        f"Current file contents at PR head (apply target; every removal line "
-                        f"with leading '-' must match this text exactly):\n{bundle}\n\n"
-                        if bundle
+                        f"GitHub PR unified diff excerpts (base→head; paths and intent only — "
+                        f"do NOT copy `-` or context lines from here; apply target is HEAD below):\n"
+                        f"{raw_diff}\n\n"
+                        if raw_diff.strip()
                         else ""
                     )
                     + (
-                        f"GitHub PR unified diff excerpts (base→head; reference for paths and style — "
-                        f"your patch applies on top of HEAD, not base):\n{raw_diff}\n\n"
-                        if raw_diff.strip()
+                        f"PR head SHA: {state.pr_head_sha or 'unknown'}\n\n"
+                        f"Current file contents at PR head (ONLY source for `-` and space-prefixed "
+                        f"context; copy verbatim; `git apply` runs against this tree):\n{bundle}\n\n"
+                        if bundle
                         else ""
                     )
                     + f"Tests run as: {configured_test_command}{retry}"
@@ -439,7 +712,9 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
                     "raw_openrouter_reply": raw[:log_cap],
                 },
             )
-            patch_content = _extract_unified_diff(raw)
+            patch_content = _extract_unified_diff(
+                raw, pr_head_bundle=state.pr_head_file_bundle
+            )
         except LLMClientError:
             pass
 

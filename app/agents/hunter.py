@@ -19,6 +19,26 @@ from app.integrations.llm_client import LLMClientError, OpenRouterClient
 logger = logging.getLogger("codesense.hunter")
 
 
+def _bundle_paths_for_dossier(
+    changed_files: list[str], dossier: TargetDossier
+) -> list[str]:
+    """Primary first (largest share of byte budget), then PR order, then extra context paths."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def add(path: str) -> None:
+        if path and path not in seen:
+            seen.add(path)
+            ordered.append(path)
+
+    add(dossier.primary_file.filepath)
+    for p in changed_files:
+        add(p)
+    for c in dossier.context_files:
+        add(c.filepath)
+    return ordered
+
+
 async def run_hunter(state: WorkflowState) -> WorkflowState:
     token = await resolve_token(state.installation_id)
 
@@ -60,7 +80,6 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             "message": f"GitHub returned {len(changed_files)} changed file(s) for this PR.",
         },
     )
-    state.pr_diff = None
 
     if not changed_files:
         state.target_dossier = TargetDossier(
@@ -101,6 +120,9 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                 "dossier": state.target_dossier.model_dump(mode="json"),
             },
         )
+        state.pr_diff = None
+        state.pr_head_sha = None
+        state.pr_head_file_bundle = None
         return state
 
     primary = changed_files[0]
@@ -125,20 +147,6 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
     excerpt = fetch_result.unified_diff_excerpt.strip()
     path_list = "\n".join(changed_files)
     state.pr_diff = excerpt if excerpt else path_list
-
-    state.pr_head_sha = None
-    state.pr_head_file_bundle = None
-    if token:
-        head_sha, bundle = await fetch_pr_head_file_bundle_for_paths(
-            repo_full_name=state.repo_full_name,
-            pr_number=state.pr_number,
-            paths=changed_files,
-            token=token,
-            max_total=min(settings.max_prompt_pr_diff, 240_000),
-        )
-        state.pr_head_sha = head_sha
-        if bundle.strip():
-            state.pr_head_file_bundle = bundle
 
     llm: OpenRouterClient | None = None
     if settings.openrouter_api_key:
@@ -221,6 +229,21 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             "thinking",
             data={"message": "Using heuristic dossier (no LLM or LLM disabled)."},
         )
+
+    state.pr_head_sha = None
+    state.pr_head_file_bundle = None
+    if token:
+        bundle_paths = _bundle_paths_for_dossier(changed_files, state.target_dossier)
+        head_sha, bundle = await fetch_pr_head_file_bundle_for_paths(
+            repo_full_name=state.repo_full_name,
+            pr_number=state.pr_number,
+            paths=bundle_paths,
+            token=token,
+            max_total=min(settings.max_prompt_pr_diff, 240_000),
+        )
+        state.pr_head_sha = head_sha
+        if bundle.strip():
+            state.pr_head_file_bundle = bundle
 
     logger.info(
         "Hunter output",

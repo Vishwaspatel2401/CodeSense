@@ -42,7 +42,10 @@ def _detect_at(path: Path) -> StackConfig | None:
             language="python",
             image="python:3.12-slim",
             setup_command=setup_cmd,
-            test_command="PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/workspace pytest -q -p no:cacheprovider",
+            test_command=(
+                "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/workspace "
+                "python -m pytest -q -p no:cacheprovider"
+            ),
         )
 
     # Python fallback — e.g. LLM patch deleted or emptied requirements.txt; still a pytest repo.
@@ -52,14 +55,20 @@ def _detect_at(path: Path) -> StackConfig | None:
             language="python",
             image="python:3.12-slim",
             setup_command="pip install --no-cache-dir -q pytest",
-            test_command="PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/workspace pytest -q -p no:cacheprovider",
+            test_command=(
+                "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/workspace "
+                "python -m pytest -q -p no:cacheprovider"
+            ),
         )
     if any(path.glob("test_*.py")):
         return StackConfig(
             language="python",
             image="python:3.12-slim",
             setup_command="pip install --no-cache-dir -q pytest",
-            test_command="PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/workspace pytest -q -p no:cacheprovider",
+            test_command=(
+                "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/workspace "
+                "python -m pytest -q -p no:cacheprovider"
+            ),
         )
 
     # Node.js — package.json

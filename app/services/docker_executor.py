@@ -19,6 +19,7 @@ import base64
 import io
 import json
 import logging
+import re
 import shlex
 import subprocess
 import tarfile
@@ -76,6 +77,57 @@ def sandbox_container_labels(request_id: str, role: str) -> dict[str, str]:
     return {SANDBOX_JOB_LABEL: request_id, SANDBOX_ROLE_LABEL: role}
 
 
+def restart_job_sandbox_containers(request_id: str, *, timeout_seconds: int = 30) -> int:
+    """
+    Restart Docker containers tagged for this job (best-effort).
+
+    Used between evaluator retries so PID1 / exec state on the per-job sandbox does not carry
+    over; always pair with :func:`remove_job_sandbox_containers` if the next run creates a new
+    container (avoids duplicate ``codesense.request_id`` labels on the daemon).
+    """
+    try:
+        import docker  # type: ignore
+    except Exception:
+        return 0
+    client = None
+    restarted = 0
+    try:
+        client = docker.from_env()
+    except Exception as exc:
+        logger.warning(
+            "Docker unavailable for job container restart",
+            extra={"request_id": request_id, "error": str(exc)},
+        )
+        return 0
+    try:
+        filt = {"label": f"{SANDBOX_JOB_LABEL}={request_id}"}
+        for c in client.containers.list(all=True, filters=filt):
+            try:
+                c.restart(timeout=timeout_seconds)
+                restarted += 1
+            except Exception as exc:
+                logger.warning(
+                    "Failed to restart sandbox container",
+                    extra={
+                        "request_id": request_id,
+                        "container_id": getattr(c, "short_id", ""),
+                        "error": str(exc),
+                    },
+                )
+        if restarted:
+            logger.info(
+                "Sandbox job container restart",
+                extra={"request_id": request_id, "restarted_count": restarted},
+            )
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return restarted
+
+
 def remove_job_sandbox_containers(request_id: str) -> None:
     """Remove Docker containers tagged for this job (best-effort). Call after PR/reporting."""
     try:
@@ -118,6 +170,19 @@ def remove_job_sandbox_containers(request_id: str) -> None:
                 client.close()
             except Exception:
                 pass
+
+
+def recycle_job_sandbox_after_failed_evaluator_attempt(request_id: str) -> None:
+    """
+    After a failed evaluator attempt when the workflow will retry: restart labeled job
+    sandboxes, then remove them.
+
+    ``execute_patch_in_sandbox`` starts a new container on each run; without this, stale
+    containers keep the same ``codesense.request_id`` label and can accumulate or leave the
+    daemon in a bad state for the next attempt.
+    """
+    restart_job_sandbox_containers(request_id)
+    remove_job_sandbox_containers(request_id)
 
 
 @dataclass(slots=True)
@@ -483,7 +548,7 @@ def _llm_infer_test_commands_from_yaml(
                 f"{combined}\n\n"
                 f"Match these stacks (language + subdir; subdir null means repo root):\n"
                 f"{stacks_desc}\n\n"
-                '{"stacks":[{"language":"python","subdir":null,"test_command":"pytest -q"}]}'
+                '{"stacks":[{"language":"python","subdir":null,"test_command":"python -m pytest -q"}]}'
             ),
             timeout_seconds=90,
             max_tokens=2048,
@@ -546,6 +611,13 @@ def _run_container_for_stack(
         patch_test_command,
         llm_test_command,
     )
+    # Shared job container mounts the repo at ``/workspace/repo`` (not ``/workspace``).
+    if job_container is not None:
+        full_cmd = re.sub(
+            r"PYTHONPATH=/workspace(?!/repo)",
+            "PYTHONPATH=/workspace/repo",
+            full_cmd,
+        )
 
     emit = emit_event or (lambda _p: None)
     start = time.perf_counter()
