@@ -4,6 +4,7 @@ import json
 import logging
 
 from app.config import file_config, settings
+from app.events import record_event
 from app.graph.state import GitPatch, WorkflowState
 from app.integrations.llm_client import LLMClientError, OpenRouterClient
 
@@ -32,6 +33,12 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
     configured_test_command = file_config.testing.command
 
     if dossier is None:
+        await record_event(
+            state.request_id,
+            "coder",
+            "error",
+            data={"message": "Missing target dossier; cannot generate a patch."},
+        )
         logger.error(
             "Coder fail-fast: missing target dossier",
             extra={
@@ -54,6 +61,17 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
 
     if state.final_status == "FAIL":
         state.final_status = "PENDING"
+
+    await record_event(
+        state.request_id,
+        "coder",
+        "thinking",
+        data={
+            "message": f"Building patch (attempt {state.attempt_count}); "
+            f"primary file `{primary_file}`.",
+            "evaluator_retry": state.attempt_count > 1,
+        },
+    )
 
     logger.info(
         "Coder input",
@@ -80,6 +98,12 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
     patch_content: str | None = None
 
     if llm is not None:
+        await record_event(
+            state.request_id,
+            "coder",
+            "thinking",
+            data={"message": "Calling LLM to produce a unified diff…"},
+        )
         raw_diff = state.pr_diff or ""
         if len(raw_diff) > settings.max_prompt_pr_diff:
             raw_diff = raw_diff[: settings.max_prompt_pr_diff - 20] + "\n...<truncated>"
@@ -121,6 +145,12 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
 
     if patch_content is None:
         if llm is None:
+            await record_event(
+                state.request_id,
+                "coder",
+                "thinking",
+                data={"message": "No LLM configured — using deterministic POC patch."},
+            )
             patch_content = _build_deterministic_patch(primary_file=primary_file)
         else:
             state.final_status = "FAIL"
@@ -131,6 +161,20 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
         target_branch=f"codesense/pr-{state.pr_number}/{state.request_id[:8]}",
         patch_content=patch_content,
         test_command_to_run="auto",  # stack_detector resolves the actual command at runtime
+    )
+
+    preview = "\n".join(patch_content.splitlines()[:12])
+    if len(patch_content.splitlines()) > 12:
+        preview += "\n…"
+    await record_event(
+        state.request_id,
+        "coder",
+        "output",
+        data={
+            "message": "Patch ready.",
+            "target_branch": state.git_patch.target_branch,
+            "patch_preview": preview,
+        },
     )
 
     logger.info(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import dataclass
 
 from app.graph.state import WorkflowState
 from app.integrations.github_api import (
@@ -14,6 +15,15 @@ from app.integrations.github_api import (
 )
 
 logger = logging.getLogger("codesense.pr_reporter")
+
+
+@dataclass(slots=True)
+class ReportResult:
+    """Outcome of posting the run summary and optional draft PR."""
+
+    comment_posted: bool
+    draft_pr_url: str | None = None
+    comment_html_url: str | None = None
 
 
 def _sanitize_branch_component(value: str) -> str:
@@ -102,7 +112,7 @@ def _build_report_body(
     return "\n".join(lines)
 
 
-async def report_workflow_result(state: WorkflowState) -> bool:
+async def report_workflow_result(state: WorkflowState) -> ReportResult:
     token = await resolve_token(state.installation_id)
 
     source_branch = "unknown"
@@ -250,7 +260,11 @@ async def report_workflow_result(state: WorkflowState) -> bool:
                 },
             },
         )
-        return True
+        return ReportResult(
+            comment_posted=True,
+            draft_pr_url=draft_pr_url,
+            comment_html_url=result.html_url,
+        )
 
     logger.warning(
         "PR report failed",
@@ -268,4 +282,8 @@ async def report_workflow_result(state: WorkflowState) -> bool:
             },
         },
     )
-    return False
+    return ReportResult(
+        comment_posted=False,
+        draft_pr_url=draft_pr_url,
+        comment_html_url=None,
+    )

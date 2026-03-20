@@ -147,3 +147,29 @@ class OpenRouterClient:
                 await asyncio.sleep(delay)
 
         raise last_error or LLMClientError("provider_error", "OpenRouter request failed.")
+
+    def complete_text_sync(
+        self,
+        *,
+        request_id: str,
+        bug_id: str,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: int = 30,
+        max_tokens: int = 1200,
+        temperature: float = 0.1,
+        max_retries: int = 1,
+    ) -> str:
+        """For sync call sites (e.g. sandbox thread in :mod:`app.services.docker_executor`)."""
+        return asyncio.run(
+            self.complete_text(
+                request_id=request_id,
+                bug_id=bug_id,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=timeout_seconds,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                max_retries=max_retries,
+            )
+        )

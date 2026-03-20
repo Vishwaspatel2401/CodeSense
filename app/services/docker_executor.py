@@ -1,14 +1,35 @@
 from __future__ import annotations
 
+"""
+Evaluation uses the **local Docker daemon** (``docker.from_env()``) on the machine that runs the
+FastAPI app. Git clone/fetch/checkout happen in a **host temp directory** first; containers then
+bind-mount that directory to ``/workspace``. Docker Desktop (or Linux dockerd) must be running
+when you start ``uvicorn`` locally.
+
+After clone + patch, YAML from the repo (``codesense.yaml``, ``docker-compose*.yml``, etc.) can be
+sent to the LLM to infer per-stack test commands when ``OPENROUTER_API_KEY`` is set. Otherwise:
+patch override → repo ``codesense.yaml`` → stack detection.
+"""
+
 import asyncio
+import json
 import logging
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from app.config import SandboxConfig
+from app.config import (
+    FileConfig,
+    SandboxConfig,
+    explicit_sandbox_image_in_raw,
+    explicit_testing_command_in_raw,
+    file_config,
+    resolve_codesense_yaml_from_workdir,
+    settings,
+)
 from app.integrations.github_api import fetch_pr_checkout
 from app.services.stack_detector import StackConfig, detect_all_stacks
 
@@ -100,10 +121,126 @@ def _result(
     )
 
 
+def _stack_label(stack: StackConfig) -> str:
+    return f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
+
+
+def _collect_repo_yaml_texts(workdir: Path) -> str:
+    """Read YAML files from the checked-out repo (same tree mounted at /workspace in containers)."""
+    parts: list[str] = []
+    for name in (
+        "codesense.yaml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    ):
+        path = workdir / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if len(text) > 60_000:
+            text = text[:60_000] + "\n...<truncated>"
+        parts.append(f"=== {name} ===\n{text}")
+    return "\n\n".join(parts)
+
+
+def _norm_subdir(v: Any) -> str | None:
+    if v is None or v == "":
+        return None
+    return str(v)
+
+
+def _parse_llm_stack_test_commands(
+    text: str, stacks: list[StackConfig]
+) -> dict[str, str] | None:
+    t = text.strip()
+    if t.startswith("```"):
+        lines = t.split("\n")
+        lines = lines[1:] if lines else lines
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        t = "\n".join(lines).strip()
+    start, end = t.find("{"), t.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(t[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    arr = data.get("stacks") if isinstance(data, dict) else None
+    if not isinstance(arr, list):
+        return None
+    out: dict[str, str] = {}
+    for s in stacks:
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            if item.get("language") != s.language:
+                continue
+            if _norm_subdir(item.get("subdir")) != s.subdir:
+                continue
+            tc = item.get("test_command")
+            if isinstance(tc, str) and tc.strip():
+                out[_stack_label(s)] = tc.strip()
+            break
+    return out if out else None
+
+
+def _llm_infer_test_commands_from_yaml(
+    *,
+    workdir: Path,
+    stacks: list[StackConfig],
+    request_id: str,
+    bug_id: str,
+) -> dict[str, str] | None:
+    if not settings.openrouter_api_key:
+        return None
+    combined = _collect_repo_yaml_texts(workdir)
+    if not combined.strip():
+        return None
+    from app.integrations.llm_client import LLMClientError, OpenRouterClient
+
+    stacks_desc = "\n".join(
+        f"- label={_stack_label(s)!r} language={s.language!r} subdir={s.subdir!r}"
+        for s in stacks
+    )
+    try:
+        client = OpenRouterClient(
+            model_name=settings.model_name,
+            api_key=settings.openrouter_api_key.get_secret_value(),
+        )
+        raw = client.complete_text_sync(
+            request_id=request_id,
+            bug_id=bug_id,
+            system_prompt=(
+                "Read the YAML files and infer one shell test command per stack. "
+                "Reply with JSON only, no markdown."
+            ),
+            user_prompt=(
+                f"{combined}\n\n"
+                f"Match these stacks (language + subdir; subdir null means repo root):\n"
+                f"{stacks_desc}\n\n"
+                '{"stacks":[{"language":"python","subdir":null,"test_command":"pytest -q"}]}'
+            ),
+            timeout_seconds=90,
+            max_tokens=2048,
+            temperature=0.1,
+        )
+        return _parse_llm_stack_test_commands(raw, stacks)
+    except LLMClientError:
+        return None
+    except Exception:
+        return None
+
+
 def _run_container_for_stack(
     detected: StackConfig,
     workdir: Path,
-    sandbox: SandboxConfig,
+    merged_config: FileConfig,
+    raw_yaml: dict | None,
+    patch_test_command: str,
+    llm_test_command: str | None,
     request_id: str,
     bug_id: str,
     repo_full_name: str,
@@ -116,15 +253,37 @@ def _run_container_for_stack(
     import docker  # type: ignore
     from docker.errors import APIError, ContainerError, DockerException, ImageNotFound  # type: ignore
 
-    label = f"{detected.language}{'/' + detected.subdir if detected.subdir else ''}"
+    sandbox = merged_config.sandbox
+    label = _stack_label(detected)
     effective_workdir = (
         f"/workspace/{detected.subdir}" if detected.subdir else "/workspace"
     )
-    effective_setup = (detected.setup_command or "").strip()
+
+    image = (
+        merged_config.sandbox.image
+        if explicit_sandbox_image_in_raw(raw_yaml)
+        else detected.image
+    )
+
+    effective_setup = (
+        merged_config.sandbox.setup_command
+        if merged_config.sandbox.setup_command is not None
+        else (detected.setup_command or "")
+    ).strip()
+    pt = (patch_test_command or "").strip()
+    if pt and pt.lower() != "auto":
+        chosen_test = pt
+    elif llm_test_command:
+        chosen_test = llm_test_command.strip()
+    elif explicit_testing_command_in_raw(raw_yaml):
+        chosen_test = merged_config.testing.command.strip()
+    else:
+        chosen_test = detected.test_command
+
     full_cmd = (
-        f"{effective_setup} && {detected.test_command}"
+        f"{effective_setup} && {chosen_test}"
         if effective_setup
-        else detected.test_command
+        else chosen_test
     )
 
     container = None
@@ -134,7 +293,7 @@ def _run_container_for_stack(
     try:
         client = docker.from_env()
         try:
-            client.images.get(detected.image)
+            client.images.get(image)
         except ImageNotFound:
             logger.info(
                 "Sandbox image missing locally; pulling",
@@ -145,15 +304,15 @@ def _run_container_for_stack(
                     "status": "running",
                     "data": {
                         "repo_full_name": repo_full_name,
-                        "image": detected.image,
+                        "image": image,
                         "stack": label,
                     },
                 },
             )
-            client.images.pull(detected.image)
+            client.images.pull(image)
 
         container = client.containers.run(
-            image=detected.image,
+            image=image,
             command=["sh", "-c", full_cmd],
             working_dir=effective_workdir,
             volumes={str(workdir): {"bind": "/workspace", "mode": "rw"}},
@@ -549,6 +708,20 @@ def _execute_sync(
             },
         )
 
+        # Per-repo codesense.yaml merged onto evaluator defaults (global file_config.testing +
+        # sandbox settings passed into this run).
+        base_for_merge = FileConfig(testing=file_config.testing, sandbox=sandbox)
+        merged_codesense, raw_codesense = resolve_codesense_yaml_from_workdir(
+            workdir, base_for_merge
+        )
+
+        llm_cmds = _llm_infer_test_commands_from_yaml(
+            workdir=workdir,
+            stacks=stacks,
+            request_id=request_id,
+            bug_id=bug_id,
+        )
+
         # ── Run one container per stack, in parallel ──────────────────────────
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -558,7 +731,10 @@ def _execute_sync(
                     _run_container_for_stack,
                     stack,
                     workdir,
-                    sandbox,
+                    merged_codesense,
+                    raw_codesense,
+                    test_command,
+                    llm_cmds.get(_stack_label(stack)) if llm_cmds else None,
                     request_id,
                     bug_id,
                     repo_full_name,

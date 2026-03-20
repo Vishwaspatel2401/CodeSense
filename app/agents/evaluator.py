@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import logging
 
-from app.config import file_config
+from app.config import file_config, settings
+from app.events import record_event
 from app.graph.state import EvaluatorLogs, WorkflowState
 from app.integrations.github_api import resolve_token
 from app.integrations.llm_client import LLMClientError, OpenRouterClient
 from app.services.docker_executor import execute_patch_in_sandbox
 
 logger = logging.getLogger("codesense.evaluator")
+
+_LOG_CAP = 12_000
+
+
+def _truncate_log(text: str, cap: int = _LOG_CAP) -> str:
+    if len(text) <= cap:
+        return text
+    return text[: cap - 20] + "\n…<truncated>"
 
 
 def _is_patch_contract_valid(patch_content: str) -> bool:
@@ -37,6 +46,16 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 "configured_test_command": configured_test_command,
                 "sandbox_image": sandbox_config.image,
             },
+        },
+    )
+
+    await record_event(
+        state.request_id,
+        "evaluator",
+        "thinking",
+        data={
+            "message": "Validating patch and preparing Docker sandbox run…",
+            "attempt": state.attempt_count,
         },
     )
 
@@ -88,7 +107,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
-    # Test command is now resolved dynamically by stack_detector inside the sandbox.
+    # Sandbox resolves test commands (patch → LLM on repo YAML if configured → codesense.yaml → stack detector).
     # We only reject if the command is completely empty.
     if not patch.test_command_to_run or not patch.test_command_to_run.strip():
         state.final_status = "FAIL"
@@ -114,6 +133,15 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         )
         return state
 
+    await record_event(
+        state.request_id,
+        "evaluator",
+        "thinking",
+        data={
+            "message": "Running clone + patch apply + tests (Docker; optional LLM on repo YAML)…",
+        },
+    )
+
     sandbox_result = await execute_patch_in_sandbox(
         request_id=state.request_id,
         bug_id=state.bug_id,
@@ -128,6 +156,20 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     if sandbox_result.success:
         state.final_status = "PASS"
         state.evaluator_logs = None
+        out = _truncate_log(sandbox_result.stdout or "")
+        err = _truncate_log(sandbox_result.stderr or "")
+        await record_event(
+            state.request_id,
+            "evaluator",
+            "sandbox_log",
+            data={
+                "success": True,
+                "exit_code": sandbox_result.exit_code,
+                "duration_ms": sandbox_result.duration_ms,
+                "stdout": out,
+                "stderr": err,
+            },
+        )
         logger.info(
             "Evaluator output",
             extra={
@@ -153,6 +195,22 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     feedback = (
         sandbox_result.error_message
         or "Sandbox execution failed; inspect stack trace for details."
+    )
+
+    out_fail = _truncate_log(sandbox_result.stdout or "")
+    err_fail = _truncate_log(sandbox_result.stderr or "")
+    await record_event(
+        state.request_id,
+        "evaluator",
+        "sandbox_log",
+        data={
+            "success": False,
+            "exit_code": sandbox_result.exit_code,
+            "duration_ms": sandbox_result.duration_ms,
+            "error_type": sandbox_result.error_type,
+            "stdout": out_fail,
+            "stderr": err_fail,
+        },
     )
 
     llm_summary: str | None = None
