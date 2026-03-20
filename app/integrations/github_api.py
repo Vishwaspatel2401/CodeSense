@@ -99,6 +99,7 @@ class GitHubCommentPostResult:
     error_type: str | None = None
     error_message: str | None = None
     http_status: int | None = None
+    html_url: str | None = None
 
 
 @dataclass(slots=True)
@@ -504,8 +505,20 @@ def _post_pr_comment_sync(
     try:
         with request.urlopen(req, timeout=10) as resp:
             status = int(resp.status)
+            raw_body = resp.read().decode("utf-8")
             if status in (200, 201):
-                return GitHubCommentPostResult(posted=True, http_status=status)
+                html_url: str | None = None
+                if raw_body:
+                    try:
+                        body_obj = json.loads(raw_body)
+                        if isinstance(body_obj, dict):
+                            url = body_obj.get("html_url")
+                            html_url = str(url) if url else None
+                    except json.JSONDecodeError:
+                        pass
+                return GitHubCommentPostResult(
+                    posted=True, http_status=status, html_url=html_url
+                )
             return GitHubCommentPostResult(
                 posted=False,
                 error_type="http_error",

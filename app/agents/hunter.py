@@ -5,8 +5,8 @@ import logging
 
 from pydantic import ValidationError
 
-from pydantic import ValidationError
 from app.config import settings
+from app.events import record_event
 
 from app.graph.state import ContextFile, PrimaryFile, TargetDossier, WorkflowState
 from app.integrations.github_api import fetch_pr_changed_files, resolve_token
@@ -17,6 +17,13 @@ logger = logging.getLogger("codesense.hunter")
 
 async def run_hunter(state: WorkflowState) -> WorkflowState:
     token = await resolve_token(state.installation_id)
+
+    await record_event(
+        state.request_id,
+        "hunter",
+        "thinking",
+        data={"message": "Resolving GitHub token and fetching PR changed files…"},
+    )
 
     logger.info(
         "Hunter input",
@@ -40,6 +47,15 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
         token=token,
     )
     changed_files = fetch_result.files
+
+    await record_event(
+        state.request_id,
+        "hunter",
+        "thinking",
+        data={
+            "message": f"GitHub returned {len(changed_files)} changed file(s) for this PR.",
+        },
+    )
     state.pr_diff = None
 
     if not changed_files:
@@ -103,6 +119,12 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             api_key=settings.openrouter_api_key.get_secret_value(),
         )
     if llm is not None:
+        await record_event(
+            state.request_id,
+            "hunter",
+            "thinking",
+            data={"message": "Calling LLM to refine primary file, context, and risk…"},
+        )
         diff_for_prompt = state.pr_diff
         if len(diff_for_prompt) > settings.max_prompt_pr_diff:
             diff_for_prompt = diff_for_prompt[: settings.max_prompt_pr_diff - 20] + "\n...<truncated>"
@@ -130,6 +152,16 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
             data = json.loads(raw[start : end + 1])
             data["bug_id"] = state.bug_id
             state.target_dossier = TargetDossier.model_validate(data)
+            await record_event(
+                state.request_id,
+                "hunter",
+                "thinking",
+                data={
+                    "message": "LLM dossier applied.",
+                    "primary_file": state.target_dossier.primary_file.filepath,
+                    "risk_level": state.target_dossier.risk_level,
+                },
+            )
         except (LLMClientError, ValueError, json.JSONDecodeError, ValidationError):
             logger.warning(
                 "Hunter LLM dossier skipped; keeping heuristic dossier",
@@ -139,6 +171,13 @@ async def run_hunter(state: WorkflowState) -> WorkflowState:
                     "stage": "hunter_llm",
                 },
             )
+    else:
+        await record_event(
+            state.request_id,
+            "hunter",
+            "thinking",
+            data={"message": "Using heuristic dossier (no LLM or LLM disabled)."},
+        )
 
     logger.info(
         "Hunter output",

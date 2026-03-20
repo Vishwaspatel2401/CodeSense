@@ -4,7 +4,9 @@ import time
 from typing import Any
 
 from app.agents import run_coder, run_evaluator, run_hunter
+from app.events import record_event
 from app.graph.state import WorkflowResult, WorkflowState
+from app.store import job_store
 
 
 def build_initial_state(
@@ -37,30 +39,96 @@ def build_initial_state(
     )
 
 
+async def _sync_job_snapshot(state: WorkflowState) -> None:
+    job_store.update(
+        state.request_id,
+        current_stage=state.current_stage,
+        final_status=state.final_status,
+        state=state.model_copy(deep=True),
+    )
+
+
 async def run_workflow(state: WorkflowState) -> WorkflowResult:
+    await record_event(
+        state.request_id,
+        "hunter",
+        "stage_start",
+        data={"stage": "hunter"},
+    )
     state.current_stage = "hunter"
+    await _sync_job_snapshot(state)
     state = await _run_timed_stage("hunter_completed", _hunter_node, state)
+    await record_event(
+        state.request_id,
+        "hunter",
+        "stage_complete",
+        data={
+            "timing_key": "hunter_completed",
+            "timing_ms": state.stage_timings.get("hunter_completed"),
+        },
+    )
+    await _sync_job_snapshot(state)
 
     while state.attempt_count < state.max_attempts:
         state.attempt_count += 1
 
+        await record_event(
+            state.request_id,
+            "coder",
+            "stage_start",
+            data={"stage": "coder", "attempt": state.attempt_count},
+        )
         state.current_stage = "coder"
+        await _sync_job_snapshot(state)
         state = await _run_timed_stage(
             "coder_completed",
             _coder_node,
             state,
             detail_stage_key=f"coder_attempt_{state.attempt_count}_completed",
         )
+        await record_event(
+            state.request_id,
+            "coder",
+            "stage_complete",
+            data={
+                "attempt": state.attempt_count,
+                "timing_ms": state.stage_timings.get(
+                    f"coder_attempt_{state.attempt_count}_completed"
+                ),
+                "final_status_after": state.final_status,
+            },
+        )
+        await _sync_job_snapshot(state)
         if state.final_status == "FAIL":
             return WorkflowResult(state=state, success=False)
 
+        await record_event(
+            state.request_id,
+            "evaluator",
+            "stage_start",
+            data={"stage": "evaluator", "attempt": state.attempt_count},
+        )
         state.current_stage = "evaluator"
+        await _sync_job_snapshot(state)
         state = await _run_timed_stage(
             "evaluator_completed",
             _evaluator_node,
             state,
             detail_stage_key=f"evaluator_attempt_{state.attempt_count}_completed",
         )
+        await record_event(
+            state.request_id,
+            "evaluator",
+            "stage_complete",
+            data={
+                "attempt": state.attempt_count,
+                "timing_ms": state.stage_timings.get(
+                    f"evaluator_attempt_{state.attempt_count}_completed"
+                ),
+                "final_status_after": state.final_status,
+            },
+        )
+        await _sync_job_snapshot(state)
 
         if state.final_status == "PASS":
             return WorkflowResult(state=state, success=True)
