@@ -43,9 +43,10 @@ CODER_SYSTEM_PROMPT = (
     "head bundle only. Prefer small hunks with extra matching context when unsure.\n\n"
     "Processing (for your alignment, not your output): CodeSense keeps from the first `diff --git`, "
     "strips trailing non-diff text, may fix a mistaken ` diff --git` line, may turn a bogus "
-    "`--- /dev/null` block into a real update when the head bundle already has that file, may "
-    "resync bad `@@` counts from the body, drops invalid sections, then runs `git apply` on a fresh "
-    "clone at PR **HEAD**. Omit `index …` unless copied from a real `git diff`."
+    "`--- /dev/null` or `@@ -0,0` (empty-old) block into a real update when the head bundle "
+    "already has that file, may resync bad `@@` counts from the body, drops invalid sections, then "
+    "runs `git apply` on a fresh clone at PR **HEAD**. Omit `index …` unless copied from a real "
+    "`git diff`."
 )
 
 CODER_USER_OUTPUT_SPEC = """\
@@ -194,6 +195,20 @@ def _has_dev_null_source(section: list[str]) -> bool:
     return any(line.rstrip("\r\n") == "--- /dev/null" for line in section)
 
 
+def _has_empty_old_side(section: list[str]) -> bool:
+    """True when every ``@@`` hunk claims old_len == 0 (model treats existing file as empty)."""
+    found_hunk = False
+    for line in section:
+        m = _HUNK_HEADER_PARSE_RE.match(line.rstrip("\n"))
+        if not m:
+            continue
+        found_hunk = True
+        old_len = int(m.group(2)) if m.group(2) is not None else 1
+        if old_len != 0:
+            return False
+    return found_hunk
+
+
 def _collect_plus_payloads_after_plusplus(section: list[str]) -> list[str] | None:
     """Lines of intended file content from '+' hunk lines only; None if mixed with -/context."""
     out: list[str] = []
@@ -304,9 +319,17 @@ def _repair_missing_file_headers(lines: list[str]) -> list[str]:
     return out
 
 
-def _repair_dev_null_adds_using_bundle(
+def _repair_bogus_adds_using_bundle(
     lines: list[str], files: dict[str, str]
 ) -> list[str]:
+    """
+    Rewrite file sections where the model treated an **existing** HEAD file as new/empty.
+
+    Catches two patterns:
+    1. ``--- /dev/null`` for a path that exists in the head bundle.
+    2. ``--- a/<path>`` with all hunks ``@@ -0,0 +…`` and only ``+`` lines — the model
+       set old_len=0, meaning "file is empty," but HEAD has content.
+    """
     if not files:
         return lines
     out: list[str] = []
@@ -327,16 +350,16 @@ def _repair_dev_null_adds_using_bundle(
             out.extend(section)
             continue
         path = m.group(1)
-        if (
-            path in files
-            and _has_dev_null_source(section)
-            and _plusplus_b_path(section) == path
-        ):
+        if path not in files or _plusplus_b_path(section) != path:
+            out.extend(section)
+            continue
+        needs_rewrite = _has_dev_null_source(section) or _has_empty_old_side(section)
+        if needs_rewrite:
             rebuilt = _rewrite_dev_null_section_using_bundle(path, files[path], section)
             if rebuilt is not None:
                 if rebuilt:
                     logger.info(
-                        "Patch repair: rewrote /dev/null add as update",
+                        "Patch repair: rewrote bogus add/empty-old as update",
                         extra={"path": path, "stage": "coder_patch_repair"},
                     )
                     out.extend(rebuilt)
@@ -552,7 +575,7 @@ def _extract_unified_diff(
     if pr_head_bundle and pr_head_bundle.strip():
         bundle_files = _parse_pr_head_bundle_files(pr_head_bundle)
         if bundle_files:
-            lines = _repair_dev_null_adds_using_bundle(lines, bundle_files)
+            lines = _repair_bogus_adds_using_bundle(lines, bundle_files)
             lines = _repair_removal_lines_from_bundle(lines, bundle_files)
 
     sections: list[list[str]] = []
