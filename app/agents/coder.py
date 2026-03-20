@@ -102,7 +102,7 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
             state.request_id,
             "coder",
             "thinking",
-            data={"message": "Calling LLM to produce a unified diff…"},
+            data={"message": "Calling LLM to produce a unified diff."},
         )
         raw_diff = state.pr_diff or ""
         if len(raw_diff) > settings.max_prompt_pr_diff:
@@ -130,6 +130,16 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
                 timeout_seconds=120,
                 max_tokens=8192,
                 temperature=0.1,
+            )
+            cap = settings.stream_log_max_chars
+            await record_event(
+                state.request_id,
+                "coder",
+                "thinking",
+                data={
+                    "message": "OpenRouter raw reply (unified diff, before cleanup)",
+                    "raw_openrouter_reply": raw[:cap],
+                },
             )
             t = raw.strip()
             if t.startswith("```"):
@@ -163,17 +173,14 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
         test_command_to_run="auto",  # stack_detector resolves the actual command at runtime
     )
 
-    preview = "\n".join(patch_content.splitlines()[:12])
-    if len(patch_content.splitlines()) > 12:
-        preview += "\n…"
     await record_event(
         state.request_id,
         "coder",
         "output",
         data={
-            "message": "Patch ready.",
+            "message": "Patch ready (full unified diff below).",
             "target_branch": state.git_patch.target_branch,
-            "patch_preview": preview,
+            "patch_content": patch_content,
         },
     )
 

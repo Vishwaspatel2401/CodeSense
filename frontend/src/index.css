@@ -7,5 +7,74 @@
 }
 
 body {
-  @apply bg-surface text-slate-100 antialiased min-h-screen;
+  @apply min-h-screen bg-surface text-slate-100 antialiased;
+  background-image:
+    radial-gradient(ellipse 120% 80% at 50% -30%, rgba(45, 212, 191, 0.09), transparent 50%),
+    radial-gradient(ellipse 70% 50% at 100% 50%, rgba(139, 92, 246, 0.06), transparent 45%);
+  background-attachment: fixed;
+}
+
+@layer components {
+  .card-interactive {
+    @apply transition-all duration-layout ease-out;
+  }
+  .card-interactive:hover {
+    @apply -translate-y-0.5 border-accent/25 shadow-panel-lg;
+  }
+  .card-interactive:active {
+    @apply translate-y-0 transition-[transform] duration-100;
+  }
+}
+
+@layer utilities {
+  .focus-ring {
+    @apply outline-none ring-2 ring-accent/45 ring-offset-2 ring-offset-surface;
+  }
+
+  .animate-in-stagger > * {
+    opacity: 0;
+    animation: fade-in-up 0.45s ease-out forwards;
+  }
+  .animate-in-stagger > *:nth-child(1) {
+    animation-delay: 0.03s;
+  }
+  .animate-in-stagger > *:nth-child(2) {
+    animation-delay: 0.08s;
+  }
+  .animate-in-stagger > *:nth-child(3) {
+    animation-delay: 0.13s;
+  }
+  .animate-in-stagger > *:nth-child(4) {
+    animation-delay: 0.18s;
+  }
+  .animate-in-stagger > *:nth-child(5) {
+    animation-delay: 0.23s;
+  }
+}
+
+@keyframes fade-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-soft {
+    animation: none !important;
+  }
+  .animate-fade-in-up {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .animate-in-stagger > * {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
 }
