@@ -56,6 +56,27 @@ function LlmRawBlock({ title, content }: { title: string; content: string }) {
   );
 }
 
+function LlmOutputLegacy({ data }: { data: Record<string, unknown> }) {
+  const label =
+    typeof data.label === "string" ? data.label : "OpenRouter / LLM output";
+  const text = typeof data.text === "string" ? data.text : "";
+  const agent = typeof data.agent === "string" ? data.agent : "";
+  return (
+    <div className="space-y-2">
+      {(agent || label) && (
+        <p className="text-[11px] text-slate-500">
+          {[agent && `Agent: ${agent}`, label].filter(Boolean).join(" · ")}
+        </p>
+      )}
+      {text ? (
+        <LlmRawBlock title="LLM output" content={text} />
+      ) : (
+        <p className="text-xs text-slate-500">(empty)</p>
+      )}
+    </div>
+  );
+}
+
 const META_KEYS = ["attempt", "evaluator_retry"] as const;
 
 function StructuredThinking({
@@ -154,13 +175,18 @@ export function AgentPayloadBody({ event }: { event: StreamEventPayload }) {
   const { event_type, data } = event;
 
   if (event_type === "llm_output") {
-    return null;
+    return <LlmOutputLegacy data={data} />;
   }
 
   if (event_type === "artifact") {
     const kind = typeof data.kind === "string" ? data.kind : "artifact";
     if (kind === "target_dossier") {
-      return null;
+      return (
+        <div className="space-y-2">
+          <p className="text-[11px] text-slate-500">Target dossier (artifact)</p>
+          <JsonBlock value={data.dossier ?? data} />
+        </div>
+      );
     }
     return <JsonBlock value={data} />;
   }
@@ -176,7 +202,15 @@ export function AgentPayloadBody({ event }: { event: StreamEventPayload }) {
   if (data.dossier != null && typeof data.dossier === "object") {
     const dossierLabel =
       typeof data.message === "string" ? data.message : "Target dossier";
-    return <p className="text-slate-300">{dossierLabel}</p>;
+    return (
+      <div className="space-y-2">
+        <p className="text-slate-300">{dossierLabel}</p>
+        <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
+          Dossier JSON
+        </p>
+        <JsonBlock value={data.dossier} />
+      </div>
+    );
   }
 
   if (typeof data.message === "string" && Object.keys(data).length === 1) {

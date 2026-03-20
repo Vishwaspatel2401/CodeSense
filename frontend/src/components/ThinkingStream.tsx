@@ -29,14 +29,8 @@ function filterLinesByStage(
   return lines.filter((e) => e.stage.toLowerCase() === stage);
 }
 
-/** Drop rows that only existed to surface raw model text (or dossier JSON) in the UI. */
+/** Drop rows that only existed to surface raw model text in the UI. */
 function isHiddenStreamEvent(e: StreamEventPayload): boolean {
-  if (e.event_type === "llm_output") return true;
-  if (e.event_type === "artifact") {
-    const kind =
-      typeof e.data?.kind === "string" ? e.data.kind : "";
-    return kind === "target_dossier";
-  }
   if (e.event_type !== "thinking") return false;
   const d = e.data;
   if (!d || typeof d !== "object") return false;
@@ -63,6 +57,7 @@ export function ThinkingStream({
           (e.event_type === "thinking" ||
             e.event_type === "output" ||
             e.event_type === "error" ||
+            e.event_type === "llm_output" ||
             e.event_type === "artifact") &&
           !isHiddenStreamEvent(e),
       ),
