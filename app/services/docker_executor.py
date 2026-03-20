@@ -12,14 +12,16 @@ patch override → repo ``codesense.yaml`` → stack detection.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.config import (
     FileConfig,
@@ -30,10 +32,63 @@ from app.config import (
     resolve_codesense_yaml_from_workdir,
     settings,
 )
+from app.events import record_event
 from app.integrations.github_api import fetch_pr_checkout
 from app.services.stack_detector import StackConfig, detect_all_stacks
 
 logger = logging.getLogger("codesense.docker_executor")
+
+# Labels so we can force-remove any sandbox containers left for a job after GitHub reporting.
+SANDBOX_JOB_LABEL = "codesense.request_id"
+SANDBOX_ROLE_LABEL = "codesense.role"
+
+
+def sandbox_container_labels(request_id: str, role: str) -> dict[str, str]:
+    return {SANDBOX_JOB_LABEL: request_id, SANDBOX_ROLE_LABEL: role}
+
+
+def remove_job_sandbox_containers(request_id: str) -> None:
+    """Remove Docker containers tagged for this job (best-effort). Call after PR/reporting."""
+    try:
+        import docker  # type: ignore
+    except Exception:
+        return
+    client = None
+    try:
+        client = docker.from_env()
+    except Exception as exc:
+        logger.warning(
+            "Docker unavailable for job container cleanup",
+            extra={"request_id": request_id, "error": str(exc)},
+        )
+        return
+    removed = 0
+    try:
+        filt = {"label": f"{SANDBOX_JOB_LABEL}={request_id}"}
+        for c in client.containers.list(all=True, filters=filt):
+            try:
+                c.remove(force=True)
+                removed += 1
+            except Exception as exc:
+                logger.warning(
+                    "Failed to remove sandbox container",
+                    extra={
+                        "request_id": request_id,
+                        "container_id": getattr(c, "short_id", ""),
+                        "error": str(exc),
+                    },
+                )
+        if removed:
+            logger.info(
+                "Sandbox job container cleanup",
+                extra={"request_id": request_id, "removed_count": removed},
+            )
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 @dataclass(slots=True)
@@ -61,6 +116,98 @@ def _auth_clone_url(clone_url: str, token: str | None) -> str:
     if clone_url.startswith("https://"):
         return clone_url.replace("https://", f"https://x-access-token:{token}@", 1)
     return clone_url
+
+
+def _sandbox_apt_env() -> dict[str, str]:
+    """Avoid debconf/TERM prompts when apt runs in minimal Docker sessions."""
+    return {
+        "DEBIAN_FRONTEND": "noninteractive",
+        "TERM": "dumb",
+        "LC_ALL": "C.UTF-8",
+    }
+
+
+def _merge_exec_env(
+    *parts: dict[str, str] | None,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for p in parts:
+        if p:
+            out.update(p)
+    return out
+
+
+def _exec_sh_in_container(
+    container: Any,
+    shell_script: str,
+    *,
+    workdir: str,
+    environment: dict[str, str] | None,
+    timeout_seconds: int,
+    emit: Callable[[dict[str, Any]], None],
+    scm_markers: dict[str, str],
+    request_id: str,
+    bug_id: str,
+) -> tuple[int, str]:
+    """Run ``sh -c`` in an existing container; stream chunks, emit SCM markers, return exit + output."""
+    api = container.client.api
+    merged = _merge_exec_env(_sandbox_apt_env(), environment)
+    env_list = [f"{k}={v}" for k, v in merged.items()] if merged else None
+    exec_id = api.exec_create(
+        container.id,
+        ["sh", "-c", shell_script],
+        workdir=workdir,
+        environment=env_list,
+        stdout=True,
+        stderr=True,
+    )
+
+    result: dict[str, tuple[int, str] | None] = {"v": None}
+    thread_exc: dict[str, BaseException] = {}
+
+    def _worker() -> None:
+        parts: list[str] = []
+        try:
+            stream = api.exec_start(exec_id, stream=True, demux=True)
+            for chunk in stream:
+                if not chunk:
+                    continue
+                out_b, err_b = chunk
+                for raw in (out_b, err_b):
+                    if not raw:
+                        continue
+                    text = raw.decode("utf-8", errors="replace")
+                    parts.append(text)
+                    for marker, msg in scm_markers.items():
+                        if marker in text:
+                            emit({"message": msg})
+            ins = api.exec_inspect(exec_id)
+            sc = int(ins.get("ExitCode", 1))
+            result["v"] = (sc, "".join(parts))
+        except BaseException as exc:
+            thread_exc["e"] = exc
+
+    th = threading.Thread(target=_worker, name="codesense-sandbox-exec", daemon=True)
+    th.start()
+    th.join(timeout=timeout_seconds)
+    if th.is_alive():
+        logger.warning(
+            "Sandbox exec timed out; killing job container",
+            extra={"request_id": request_id, "bug_id": bug_id},
+        )
+        try:
+            container.kill()
+        except Exception:
+            pass
+        th.join(timeout=3.0)
+        return 97, "Sandbox command timed out.\n"
+
+    if "e" in thread_exc:
+        raise thread_exc["e"]
+    v = result["v"]
+    if v is None:
+        return 97, ""
+    return v
 
 
 def _run_cmd(
@@ -245,20 +392,31 @@ def _run_container_for_stack(
     request_id: str,
     bug_id: str,
     repo_full_name: str,
+    *,
+    job_container: Any | None = None,
+    emit_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> SandboxExecutionResult:
     """
-    Spin up one Docker container for a single detected stack and return its
-    SandboxExecutionResult.  Thread-safe — uses only local variables.
-    Cleanup (remove container, close client) is handled before returning.
+    Run tests for one stack in either a dedicated short-lived container (legacy)
+    or via ``exec`` into the shared per-job sandbox container.
     """
     import docker  # type: ignore
     from docker.errors import APIError, ContainerError, DockerException, ImageNotFound  # type: ignore
 
     sandbox = merged_config.sandbox
     label = _stack_label(detected)
-    effective_workdir = (
-        f"/workspace/{detected.subdir}" if detected.subdir else "/workspace"
-    )
+    # Legacy per-stack containers bind only ``repo_root`` to ``/workspace``.
+    # The shared job container binds the parent dir so the repo is ``/workspace/repo``.
+    if job_container is not None:
+        effective_workdir = (
+            f"/workspace/repo/{detected.subdir}"
+            if detected.subdir
+            else "/workspace/repo"
+        )
+    else:
+        effective_workdir = (
+            f"/workspace/{detected.subdir}" if detected.subdir else "/workspace"
+        )
 
     image = (
         merged_config.sandbox.image
@@ -287,9 +445,51 @@ def _run_container_for_stack(
         else chosen_test
     )
 
+    emit = emit_event or (lambda _p: None)
+    start = time.perf_counter()
+
+    if job_container is not None:
+        test_script = f"set -e\n{full_cmd}"
+        try:
+            status_code, logs = _exec_sh_in_container(
+                job_container,
+                test_script,
+                workdir=effective_workdir,
+                environment=None,
+                timeout_seconds=int(sandbox.timeout_seconds),
+                emit=emit,
+                scm_markers={},
+                request_id=request_id,
+                bug_id=bug_id,
+            )
+        except (DockerException, APIError) as exc:
+            return SandboxExecutionResult(
+                success=False,
+                exit_code=98,
+                stdout="",
+                stderr=str(exc),
+                duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                error_type="docker_error",
+                error_message=f"[{label}] Docker exec failed: {exc}",
+                error_classification="infrastructure",
+            )
+
+        success = status_code == 0
+        return SandboxExecutionResult(
+            success=success,
+            exit_code=status_code,
+            stdout=_truncate(logs),
+            stderr="",
+            duration_ms=round((time.perf_counter() - start) * 1000, 2),
+            error_type=None if success else "test_command_failed",
+            error_message=(
+                None if success else f"[{label}] Sandbox test command exited non-zero."
+            ),
+            error_classification=None if success else "runtime",
+        )
+
     container = None
     client = None
-    start = time.perf_counter()
 
     try:
         client = docker.from_env()
@@ -323,6 +523,7 @@ def _run_container_for_stack(
             network_disabled=not sandbox.network_enabled,
             mem_limit=f"{sandbox.memory_limit_mb}m",
             nano_cpus=int(sandbox.cpu_limit * 1_000_000_000),
+            labels=sandbox_container_labels(request_id, f"sandbox_test:{label}"),
         )
 
         result = container.wait(timeout=sandbox.timeout_seconds)
@@ -423,6 +624,7 @@ def _execute_sync(
     clone_url: str,
     head_sha: str,
     github_token: str | None,
+    emit_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> SandboxExecutionResult:
     start = time.perf_counter()
     patch_apply_start = 0.0
@@ -446,335 +648,393 @@ def _execute_sync(
     with tempfile.TemporaryDirectory(prefix=f"codesense-{request_id[:8]}-") as tmp:
         workdir = Path(tmp) / "repo"
         workdir.parent.mkdir(parents=True, exist_ok=True)
+        repo_root = workdir / "repo"
 
-        clone_url = _auth_clone_url(clone_url, github_token)
-        try:
-            rc, out, err = _run_cmd(
-                ["git", "clone", "--depth", "1", clone_url, str(workdir)],
-                cwd=Path(tmp),
-                timeout_seconds=sandbox.timeout_seconds,
-            )
-        except subprocess.TimeoutExpired:
-            return _result(
-                success=False,
-                exit_code=97,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="timeout",
-                error_message="Sandbox execution timed out during git clone.",
-            )
-        stdout += out
-        stderr += err
-        if rc != 0:
-            return _result(
-                success=False,
-                exit_code=92,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="git_clone_failed",
-                error_message="Failed to clone repository for sandbox evaluation.",
-            )
-
-        try:
-            rc, out, err = _run_cmd(
-                ["git", "fetch", "--depth", "1", "origin", head_sha],
-                cwd=workdir,
-                timeout_seconds=sandbox.timeout_seconds,
-            )
-        except subprocess.TimeoutExpired:
-            return _result(
-                success=False,
-                exit_code=97,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="timeout",
-                error_message="Sandbox execution timed out during git fetch.",
-            )
-        stdout += out
-        stderr += err
-        if rc != 0:
-            return _result(
-                success=False,
-                exit_code=93,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="git_fetch_failed",
-                error_message="Failed to fetch PR head SHA.",
-            )
-
-        try:
-            rc, out, err = _run_cmd(
-                ["git", "checkout", "--detach", head_sha],
-                cwd=workdir,
-                timeout_seconds=sandbox.timeout_seconds,
-            )
-        except subprocess.TimeoutExpired:
-            return _result(
-                success=False,
-                exit_code=97,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="timeout",
-                error_message="Sandbox execution timed out during git checkout.",
-            )
-        stdout += out
-        stderr += err
-        if rc != 0:
-            return _result(
-                success=False,
-                exit_code=94,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="git_checkout_failed",
-                error_message="Failed to checkout PR head SHA.",
-            )
-
-        # ── Stack detection ───────────────────────────────────────────────────
-        stacks = detect_all_stacks(workdir)
-        if not stacks:
-            return _result(
-                success=False,
-                exit_code=99,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="unknown_stack",
-                error_message=(
-                    "Could not detect tech stack. "
-                    "No requirements.txt, setup.py, pyproject.toml, package.json, "
-                    "pom.xml, build.gradle, or go.mod found in repository."
-                ),
-            )
-
-        logger.info(
-            "Stacks detected",
-            extra={
-                "request_id": request_id,
-                "bug_id": bug_id,
-                "stage": "sandbox_prepare",
-                "status": "stacks_detected",
-                "data": {
-                    "repo_full_name": repo_full_name,
-                    "count": len(stacks),
-                    "languages": [s.language for s in stacks],
-                    "subdirs": [s.subdir or "root" for s in stacks],
-                },
-            },
-        )
-
-        patch_path = workdir / "codesense.patch"
+        # Keep patch in a subdir so `git clone` can clone into /workspace/repo
+        # while the patch file remains mounted and available for git apply.
+        patch_dir = workdir / ".codesense_patch"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = patch_dir / "codesense.patch"
         patch_path.write_text(patch_content, encoding="utf-8")
 
-        patch_apply_start = time.perf_counter()
+        docker_client = None
         try:
-            rc, out, err = _run_cmd(
-                ["git", "apply", "--check", str(patch_path)],
-                cwd=workdir,
-                timeout_seconds=sandbox.timeout_seconds,
-            )
-        except subprocess.TimeoutExpired:
-            logger.warning(
-                "Sandbox patch apply failed",
-                extra={
-                    "request_id": request_id,
-                    "bug_id": bug_id,
-                    "stage": "sandbox_patch_apply",
-                    "status": "failed",
-                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
-                    "data": {
-                        "repo_full_name": repo_full_name,
-                        "pr_number": pr_number,
-                        "error_type": "timeout",
-                        "error_classification": "timeout",
-                    },
-                },
-            )
+            import docker  # type: ignore
+
+            docker_client = docker.from_env()
+        except Exception:
             return _result(
                 success=False,
-                exit_code=97,
-                stdout=stdout,
-                stderr=stderr,
+                exit_code=90,
+                stdout="",
+                stderr="",
                 start=start,
-                error_type="timeout",
-                error_message="Sandbox execution timed out during patch check.",
-            )
-        stdout += out
-        stderr += err
-        if rc != 0:
-            logger.warning(
-                "Sandbox patch apply failed",
-                extra={
-                    "request_id": request_id,
-                    "bug_id": bug_id,
-                    "stage": "sandbox_patch_apply",
-                    "status": "failed",
-                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
-                    "data": {
-                        "repo_full_name": repo_full_name,
-                        "pr_number": pr_number,
-                        "error_type": "patch_check_failed",
-                        "error_classification": "patch",
-                    },
-                },
-            )
-            return _result(
-                success=False,
-                exit_code=95,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="patch_check_failed",
-                error_message="Patch failed git apply --check.",
+                error_type="docker_sdk_missing",
+                error_message="Docker SDK unavailable during sandbox prep.",
             )
 
         try:
-            rc, out, err = _run_cmd(
-                ["git", "apply", str(patch_path)],
-                cwd=workdir,
-                timeout_seconds=sandbox.timeout_seconds,
-            )
-        except subprocess.TimeoutExpired:
-            logger.warning(
-                "Sandbox patch apply failed",
-                extra={
-                    "request_id": request_id,
-                    "bug_id": bug_id,
-                    "stage": "sandbox_patch_apply",
-                    "status": "failed",
-                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
-                    "data": {
-                        "repo_full_name": repo_full_name,
-                        "pr_number": pr_number,
-                        "error_type": "timeout",
-                        "error_classification": "timeout",
-                    },
-                },
-            )
-            return _result(
-                success=False,
-                exit_code=97,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="timeout",
-                error_message="Sandbox execution timed out during patch apply.",
-            )
-        stdout += out
-        stderr += err
-        if rc != 0:
-            logger.warning(
-                "Sandbox patch apply failed",
-                extra={
-                    "request_id": request_id,
-                    "bug_id": bug_id,
-                    "stage": "sandbox_patch_apply",
-                    "status": "failed",
-                    "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
-                    "data": {
-                        "repo_full_name": repo_full_name,
-                        "pr_number": pr_number,
-                        "error_type": "patch_apply_failed",
-                        "error_classification": "patch",
-                    },
-                },
-            )
-            return _result(
-                success=False,
-                exit_code=96,
-                stdout=stdout,
-                stderr=stderr,
-                start=start,
-                error_type="patch_apply_failed",
-                error_message="Patch failed to apply.",
-            )
-
-        logger.info(
-            "Sandbox patch applied",
-            extra={
-                "request_id": request_id,
-                "bug_id": bug_id,
-                "stage": "sandbox_patch_apply",
-                "status": "success",
-                "duration_ms": round((time.perf_counter() - patch_apply_start) * 1000, 2),
-                "data": {
-                    "repo_full_name": repo_full_name,
-                    "pr_number": pr_number,
-                },
-            },
-        )
-
-        # Per-repo codesense.yaml merged onto evaluator defaults (global file_config.testing +
-        # sandbox settings passed into this run).
-        base_for_merge = FileConfig(testing=file_config.testing, sandbox=sandbox)
-        merged_codesense, raw_codesense = resolve_codesense_yaml_from_workdir(
-            workdir, base_for_merge
-        )
-
-        llm_cmds = _llm_infer_test_commands_from_yaml(
-            workdir=workdir,
-            stacks=stacks,
-            request_id=request_id,
-            bug_id=bug_id,
-        )
-
-        # ── Run one container per stack, in parallel ──────────────────────────
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        with ThreadPoolExecutor(max_workers=len(stacks)) as pool:
-            future_to_stack = {
-                pool.submit(
-                    _run_container_for_stack,
-                    stack,
-                    workdir,
-                    merged_codesense,
-                    raw_codesense,
-                    test_command,
-                    llm_cmds.get(_stack_label(stack)) if llm_cmds else None,
-                    request_id,
-                    bug_id,
-                    repo_full_name,
-                ): stack
-                for stack in stacks
+            emit = emit_event if emit_event else (lambda _payload: None)
+    
+            scm_markers: dict[str, str] = {
+                "__CS_EVT__container_prep_clone_started": "sandbox_prepare: container started (clone+checkout).",
+                "__CS_EVT__scm_clone_started": "scm: git clone started.",
+                "__CS_EVT__scm_clone_completed": "scm: git clone completed.",
+                "__CS_EVT__scm_checkout_started": "scm: git fetch + checkout started.",
+                "__CS_EVT__scm_checkout_completed": "scm: git fetch + checkout completed.",
+                "__CS_EVT__patch_check_started": "patch: git apply --check started.",
+                "__CS_EVT__patch_check_completed": "patch: git apply --check completed.",
+                "__CS_EVT__patch_apply_started": "patch: git apply started.",
+                "__CS_EVT__patch_apply_completed": "patch: git apply completed.",
             }
-            per_stack_results: dict[str, SandboxExecutionResult] = {}
-            for future in as_completed(future_to_stack):
-                stack = future_to_stack[future]
-                label = f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
-                per_stack_results[label] = future.result()
+    
+            def _ensure_image(image: str) -> None:
+                try:
+                    docker_client.images.get(image)
+                except Exception:
+                    emit({"message": f"sandbox_prepare: pulling docker image {image}."})
+                    docker_client.images.pull(image)
+    
+            image = sandbox.image
+            _ensure_image(image)
 
-        # ── Aggregate ─────────────────────────────────────────────────────────
-        overall_success = all(r.success for r in per_stack_results.values())
+            clone_env = {
+                "CODESENSE_CLONE_URL": _auth_clone_url(clone_url, github_token),
+                "CODESENSE_HEAD_SHA": head_sha,
+            }
 
-        combined_stdout = stdout  # include git clone / patch output
-        for label, r in per_stack_results.items():
-            combined_stdout += (
-                f"\n{'=' * 60}\n=== {label} ===\n{'=' * 60}\n{r.stdout}"
-            )
+            clone_script = r"""
+    set -e
+    if ! command -v git >/dev/null 2>&1; then
+      if [ -f /etc/debian_version ]; then
+        export DEBIAN_FRONTEND=noninteractive
+        export TERM=dumb
+        apt-get update -y && apt-get install -y git ca-certificates
+      elif [ -f /etc/alpine-release ]; then
+        apk add --no-cache git ca-certificates
+      else
+        echo "__CS_EVT__git_install_failed"
+        exit 210
+      fi
+    fi
 
-        failing = {lbl: r for lbl, r in per_stack_results.items() if not r.success}
-        first_fail = next(iter(failing.values()), None)
+    echo "__CS_EVT__container_prep_clone_started"
+    rm -rf /workspace/repo
 
-        return _result(
-            success=overall_success,
-            exit_code=0 if overall_success else (first_fail.exit_code if first_fail else -1),
-            stdout=combined_stdout,
-            stderr=stderr,
-            start=start,
-            error_type=(
-                None if overall_success
-                else (first_fail.error_type if first_fail else "test_command_failed")
-            ),
-            error_message=(
-                None if overall_success
-                else f"Failed stacks: {', '.join(failing.keys())}"
-            ),
-        )
+    echo "__CS_EVT__scm_clone_started"
+    git clone --depth 1 "$CODESENSE_CLONE_URL" /workspace/repo || exit 201
+    echo "__CS_EVT__scm_clone_completed"
+
+    echo "__CS_EVT__scm_checkout_started"
+    git -C /workspace/repo fetch --depth 1 origin "$CODESENSE_HEAD_SHA" || exit 202
+    git -C /workspace/repo checkout --detach "$CODESENSE_HEAD_SHA" || exit 203
+    echo "__CS_EVT__scm_checkout_completed"
+    """
+
+            patch_script = r"""
+    set -e
+    if ! command -v git >/dev/null 2>&1; then
+      if [ -f /etc/debian_version ]; then
+        export DEBIAN_FRONTEND=noninteractive
+        export TERM=dumb
+        apt-get update -y && apt-get install -y git ca-certificates
+      elif [ -f /etc/alpine-release ]; then
+        apk add --no-cache git ca-certificates
+      else
+        exit 210
+      fi
+    fi
+
+    echo "__CS_EVT__patch_check_started"
+    git -C /workspace/repo apply --check /workspace/.codesense_patch/codesense.patch || exit 205
+    echo "__CS_EVT__patch_check_completed"
+
+    echo "__CS_EVT__patch_apply_started"
+    git -C /workspace/repo apply /workspace/.codesense_patch/codesense.patch || exit 206
+    echo "__CS_EVT__patch_apply_completed"
+    """
+
+            run_kw: dict[str, Any] = {
+                "image": image,
+                # Idle PID 1; clone/patch/tests use ``docker exec`` (see CodeSense UI / API logs).
+                "command": ["tail", "-f", "/dev/null"],
+                "working_dir": "/workspace",
+                "volumes": {str(workdir): {"bind": "/workspace", "mode": "rw"}},
+                "detach": True,
+                "stderr": True,
+                "stdout": True,
+                "mem_limit": f"{sandbox.memory_limit_mb}m",
+                "nano_cpus": int(sandbox.cpu_limit * 1_000_000_000),
+                "labels": sandbox_container_labels(request_id, "sandbox_job"),
+            }
+            if sandbox.network_enabled:
+                run_kw["network_disabled"] = False
+            else:
+                run_kw["network_mode"] = "none"
+
+            job_container = None
+            try:
+                emit(
+                    {
+                        "message": "sandbox_prepare: starting one sandbox container for clone, patch, and tests.",
+                    }
+                )
+                job_container = docker_client.containers.run(**run_kw)
+            except Exception as exc:
+                return _result(
+                    success=False,
+                    exit_code=98,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type="docker_error",
+                    error_message=f"Could not start job sandbox container: {exc}",
+                )
+
+            try:
+                emit(
+                    {"message": "sandbox_prepare: clone + checkout (exec in job container)."}
+                )
+                try:
+                    status_code, out_clone = _exec_sh_in_container(
+                        job_container,
+                        clone_script,
+                        workdir="/workspace",
+                        environment=clone_env,
+                        timeout_seconds=int(sandbox.timeout_seconds),
+                        emit=emit,
+                        scm_markers=scm_markers,
+                        request_id=request_id,
+                        bug_id=bug_id,
+                    )
+                except Exception as exc:
+                    return _result(
+                        success=False,
+                        exit_code=98,
+                        stdout=stdout,
+                        stderr=stderr,
+                        start=start,
+                        error_type="docker_error",
+                        error_message=f"Docker exec failed during clone: {exc}",
+                    )
+                stdout += out_clone
+
+                if status_code != 0:
+                    if status_code == 97:
+                        return _result(
+                            success=False,
+                            exit_code=97,
+                            stdout=stdout,
+                            stderr=stderr,
+                            start=start,
+                            error_type="timeout",
+                            error_message="Sandbox timed out during clone+checkout.",
+                        )
+                    error_map = {
+                        201: "git_clone_failed",
+                        202: "git_fetch_failed",
+                        203: "git_checkout_failed",
+                        210: "infrastructure",
+                    }
+                    error_type = error_map.get(status_code, "infrastructure")
+                    return _result(
+                        success=False,
+                        exit_code=status_code,
+                        stdout=stdout,
+                        stderr=stderr,
+                        start=start,
+                        error_type=error_type,
+                        error_message="Container clone+checkout failed.",
+                    )
+
+                # ── YAML load (after clone, before patch) ───────────────────────
+                emit({"message": "config: loading codesense.yaml (if present)."})
+                base_for_merge = FileConfig(testing=file_config.testing, sandbox=sandbox)
+                merged_codesense, raw_codesense = resolve_codesense_yaml_from_workdir(
+                    repo_root, base_for_merge
+                )
+                if raw_codesense is not None:
+                    emit({"message": "config: codesense.yaml loaded."})
+                else:
+                    emit({"message": "config: codesense.yaml not found; using defaults."})
+
+                emit({"message": "sandbox_prepare: applying patch (exec in job container)."})
+                try:
+                    status_code2, out_patch = _exec_sh_in_container(
+                        job_container,
+                        patch_script,
+                        workdir="/workspace",
+                        environment=None,
+                        timeout_seconds=int(sandbox.timeout_seconds),
+                        emit=emit,
+                        scm_markers=scm_markers,
+                        request_id=request_id,
+                        bug_id=bug_id,
+                    )
+                except Exception as exc:
+                    return _result(
+                        success=False,
+                        exit_code=98,
+                        stdout=stdout,
+                        stderr=stderr,
+                        start=start,
+                        error_type="docker_error",
+                        error_message=f"Docker exec failed during patch: {exc}",
+                    )
+                stdout += out_patch
+
+                if status_code2 != 0:
+                    if status_code2 == 97:
+                        return _result(
+                            success=False,
+                            exit_code=97,
+                            stdout=stdout,
+                            stderr=stderr,
+                            start=start,
+                            error_type="timeout",
+                            error_message="Sandbox timed out during patch apply.",
+                        )
+                    error_map2 = {
+                        205: "patch_check_failed",
+                        206: "patch_apply_failed",
+                        210: "infrastructure",
+                    }
+                    error_type2 = error_map2.get(status_code2, "patch_apply_failed")
+                    return _result(
+                        success=False,
+                        exit_code=status_code2,
+                        stdout=stdout,
+                        stderr=stderr,
+                        start=start,
+                        error_type=error_type2,
+                        error_message="Container patch apply failed.",
+                    )
+
+                emit({"message": "patch: patch apply completed (repo is patched)."})
+
+                # ── Stack detection after patch ────────────────────────────────
+                stacks = detect_all_stacks(repo_root)
+                if not stacks:
+                    return _result(
+                        success=False,
+                        exit_code=99,
+                        stdout=stdout,
+                        stderr=stderr,
+                        start=start,
+                        error_type="unknown_stack",
+                        error_message="Could not detect tech stack after patch apply.",
+                    )
+
+                emit(
+                    {
+                        "message": "stacks: detected "
+                        + str(len(stacks))
+                        + " stack(s): "
+                        + ", ".join(
+                            f"{s.language}{'/' + s.subdir if s.subdir else ''}"
+                            for s in stacks
+                        ),
+                    }
+                )
+
+                # Deterministic mode (codesense_det): do not infer per-stack test
+                # commands via LLM. We use explicit `codesense.yaml.testing.command`
+                # when present, otherwise stack detector defaults.
+                llm_cmds = None
+
+                # ── Emit commands we will run (from YAML + stack detection) ─
+                for stack in stacks:
+                    label = f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
+                    pt = (test_command or "").strip()
+                    explicit_cmd = explicit_testing_command_in_raw(raw_codesense)
+                    if pt and pt.lower() != "auto":
+                        chosen_test = pt
+                        cmd_source = "patch override"
+                    elif explicit_cmd:
+                        chosen_test = merged_codesense.testing.command.strip()
+                        cmd_source = "codesense.yaml.testing.command"
+                    else:
+                        chosen_test = stack.test_command
+                        cmd_source = "stack detector"
+
+                    effective_setup = (
+                        merged_codesense.sandbox.setup_command
+                        if merged_codesense.sandbox.setup_command is not None
+                        else (stack.setup_command or "")
+                    ).strip()
+                    full_cmd = (
+                        f"{effective_setup} && {chosen_test}"
+                        if effective_setup
+                        else chosen_test
+                    )
+                    emit({"message": f"commands: {label} ({cmd_source}) -> {full_cmd}"})
+
+                # ── Tests: exec per stack in the same job container ───────────
+                per_stack_results: dict[str, SandboxExecutionResult] = {}
+                for stack in stacks:
+                    label = f"{stack.language}{'/' + stack.subdir if stack.subdir else ''}"
+                    emit({"message": f"tests: starting {label}."})
+                    per_stack_results[label] = _run_container_for_stack(
+                        stack,
+                        repo_root,
+                        merged_codesense,
+                        raw_codesense,
+                        test_command,
+                        llm_cmds.get(_stack_label(stack)) if llm_cmds else None,
+                        request_id,
+                        bug_id,
+                        repo_full_name,
+                        job_container=job_container,
+                        emit_event=emit,
+                    )
+                    emit(
+                        {
+                            "message": f"tests: finished {label} (success={per_stack_results[label].success}, exit_code={per_stack_results[label].exit_code})."
+                        }
+                    )
+
+                # ── Aggregate ───────────────────────────────────────────────
+                overall_success = all(r.success for r in per_stack_results.values())
+                combined_stdout = stdout
+                for label, r in per_stack_results.items():
+                    combined_stdout += (
+                        f"\n{'=' * 60}\n=== {label} ===\n{'=' * 60}\n{r.stdout}"
+                    )
+
+                failing = {lbl: r for lbl, r in per_stack_results.items() if not r.success}
+                first_fail = next(iter(failing.values()), None)
+
+                return _result(
+                    success=overall_success,
+                    exit_code=0 if overall_success else (first_fail.exit_code if first_fail else -1),
+                    stdout=combined_stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type=(
+                        None
+                        if overall_success
+                        else (first_fail.error_type if first_fail else "test_command_failed")
+                    ),
+                    error_message=(
+                        None
+                        if overall_success
+                        else f"Failed stacks: {', '.join(failing.keys())}"
+                    ),
+                )
+
+            finally:
+                # Job container is removed in the queue worker after GitHub draft PR + PR
+                # comment (`remove_job_sandbox_containers`); keep it running through reporting.
+                pass
+
+        finally:
+            if docker_client is not None:
+                try:
+                    docker_client.close()
+                except Exception:
+                    pass
+
+        # End of sandbox execution.
 
 
 async def execute_patch_in_sandbox(
@@ -788,109 +1048,151 @@ async def execute_patch_in_sandbox(
     sandbox: SandboxConfig,
     github_token: str | None,
 ) -> SandboxExecutionResult:
+    # Stream fine-grained evaluator timeline via SSE by bridging sync docker
+    # work (runs in a worker thread) -> async SSE emitter.
+    stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    async def _pump_events() -> None:
+        while True:
+            item = await stream_queue.get()
+            if item is None:
+                return
+            await record_event(
+                request_id,
+                "evaluator",
+                "thinking",
+                data=item,
+            )
+
+    emit_event: Callable[[dict[str, Any]], None] = (
+        lambda payload: loop.call_soon_threadsafe(
+            stream_queue.put_nowait, payload
+        )
+    )
+
+    pump_task = asyncio.create_task(_pump_events())
     prepare_start = time.perf_counter()
 
-    logger.info(
-        "Sandbox execution requested",
-        extra={
-            "request_id": request_id,
-            "bug_id": bug_id,
-            "stage": "sandbox_prepare",
-            "status": "running",
-            "data": {
-                "repo_full_name": repo_full_name,
-                "pr_number": pr_number,
-                "image": sandbox.image,
-                "network_enabled": sandbox.network_enabled,
-                "timeout_seconds": sandbox.timeout_seconds,
-            },
-        },
-    )
-
-    checkout = await fetch_pr_checkout(
-        repo_full_name=repo_full_name,
-        pr_number=pr_number,
-        token=github_token,
-    )
-    if not checkout.found or not checkout.clone_url or not checkout.head_sha:
-        failure_result = SandboxExecutionResult(
-            success=False,
-            exit_code=91,
-            stdout="",
-            stderr="",
-            duration_ms=0.0,
-            error_type=checkout.error_type or "checkout_failed",
-            error_message=checkout.error_message
-            or "Unable to fetch PR checkout metadata.",
-            error_classification=_classify_error(checkout.error_type or "checkout_failed"),
-        )
-
-        logger.warning(
-            "Sandbox prepare failed",
+    try:
+        logger.info(
+            "Sandbox execution requested",
             extra={
                 "request_id": request_id,
                 "bug_id": bug_id,
                 "stage": "sandbox_prepare",
-                "status": "failed",
+                "status": "running",
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "image": sandbox.image,
+                    "network_enabled": sandbox.network_enabled,
+                    "timeout_seconds": sandbox.timeout_seconds,
+                },
+            },
+        )
+
+        emit_event({"message": "sandbox_prepare: resolving PR checkout metadata."})
+
+        checkout = await fetch_pr_checkout(
+            repo_full_name=repo_full_name,
+            pr_number=pr_number,
+            token=github_token,
+        )
+        if not checkout.found or not checkout.clone_url or not checkout.head_sha:
+            failure_result = SandboxExecutionResult(
+                success=False,
+                exit_code=91,
+                stdout="",
+                stderr="",
+                duration_ms=0.0,
+                error_type=checkout.error_type or "checkout_failed",
+                error_message=checkout.error_message
+                or "Unable to fetch PR checkout metadata.",
+                error_classification=_classify_error(
+                    checkout.error_type or "checkout_failed"
+                ),
+            )
+
+            logger.warning(
+                "Sandbox prepare failed",
+                extra={
+                    "request_id": request_id,
+                    "bug_id": bug_id,
+                    "stage": "sandbox_prepare",
+                    "status": "failed",
+                    "duration_ms": round(
+                        (time.perf_counter() - prepare_start) * 1000, 2
+                    ),
+                    "data": {
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "error_type": failure_result.error_type,
+                        "error_classification": failure_result.error_classification,
+                        "error_message": failure_result.error_message,
+                    },
+                },
+            )
+            return failure_result
+
+        emit_event(
+            {
+                "message": f"sandbox_prepare: cloning PR head (sha={checkout.head_sha[:7]})."
+            }
+        )
+
+        logger.info(
+            "Sandbox prepare completed",
+            extra={
+                "request_id": request_id,
+                "bug_id": bug_id,
+                "stage": "sandbox_prepare",
+                "status": "ready",
                 "duration_ms": round((time.perf_counter() - prepare_start) * 1000, 2),
                 "data": {
                     "repo_full_name": repo_full_name,
                     "pr_number": pr_number,
-                    "error_type": failure_result.error_type,
-                    "error_classification": failure_result.error_classification,
-                    "error_message": failure_result.error_message,
+                    "head_sha": checkout.head_sha,
                 },
             },
         )
-        return failure_result
 
-    logger.info(
-        "Sandbox prepare completed",
-        extra={
-            "request_id": request_id,
-            "bug_id": bug_id,
-            "stage": "sandbox_prepare",
-            "status": "ready",
-            "duration_ms": round((time.perf_counter() - prepare_start) * 1000, 2),
-            "data": {
-                "repo_full_name": repo_full_name,
-                "pr_number": pr_number,
-                "head_sha": checkout.head_sha,
+        result = await asyncio.to_thread(
+            _execute_sync,
+            request_id=request_id,
+            bug_id=bug_id,
+            repo_full_name=repo_full_name,
+            pr_number=pr_number,
+            patch_content=patch_content,
+            test_command=test_command,
+            sandbox=sandbox,
+            clone_url=checkout.clone_url,
+            head_sha=checkout.head_sha,
+            github_token=github_token,
+            emit_event=emit_event,
+        )
+
+        logger.info(
+            "Sandbox execution finished",
+            extra={
+                "request_id": request_id,
+                "bug_id": bug_id,
+                "stage": "sandbox_test_run",
+                "status": "success" if result.success else "failed",
+                "duration_ms": result.duration_ms,
+                "data": {
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "exit_code": result.exit_code,
+                    "error_type": result.error_type,
+                    "error_classification": result.error_classification,
+                    "error_message": result.error_message,
+                },
             },
-        },
-    )
+        )
 
-    result = await asyncio.to_thread(
-        _execute_sync,
-        request_id=request_id,
-        bug_id=bug_id,
-        repo_full_name=repo_full_name,
-        pr_number=pr_number,
-        patch_content=patch_content,
-        test_command=test_command,
-        sandbox=sandbox,
-        clone_url=checkout.clone_url,
-        head_sha=checkout.head_sha,
-        github_token=github_token,
-    )
-
-    logger.info(
-        "Sandbox execution finished",
-        extra={
-            "request_id": request_id,
-            "bug_id": bug_id,
-            "stage": "sandbox_test_run",
-            "status": "success" if result.success else "failed",
-            "duration_ms": result.duration_ms,
-            "data": {
-                "repo_full_name": repo_full_name,
-                "pr_number": pr_number,
-                "exit_code": result.exit_code,
-                "error_type": result.error_type,
-                "error_classification": result.error_classification,
-                "error_message": result.error_message,
-            },
-        },
-    )
-
-    return result
+        return result
+    finally:
+        # Stop SSE pump.
+        loop.call_soon_threadsafe(stream_queue.put_nowait, None)
+        await pump_task

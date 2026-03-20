@@ -9,6 +9,7 @@ from typing import Any
 
 from app.events import record_event
 from app.graph.workflow import build_initial_state, run_workflow
+from app.services.docker_executor import remove_job_sandbox_containers
 from app.services.pr_reporter import report_workflow_result
 from app.store import job_store
 
@@ -92,6 +93,21 @@ class InMemoryJobQueue:
                     data={"message": "Reporting to GitHub (draft PR + PR comment)…"},
                 )
                 report = await report_workflow_result(result.state)
+
+                # Remove labeled sandbox containers only after GitHub draft PR + PR comment
+                # flow has finished; avoid tearing down while the workflow/sandbox is still running.
+                try:
+                    await asyncio.to_thread(
+                        remove_job_sandbox_containers, job.request_id
+                    )
+                except Exception as cleanup_exc:  # pragma: no cover
+                    self._logger.warning(
+                        "Sandbox Docker cleanup failed",
+                        extra={
+                            "request_id": job.request_id,
+                            "error": str(cleanup_exc),
+                        },
+                    )
 
                 duration_ms = round((time.perf_counter() - start) * 1000, 2)
 
