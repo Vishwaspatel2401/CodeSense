@@ -903,12 +903,33 @@ def _execute_sync(
                 + _SH_PATCH_GIT_INSTALL_ELSE
                 + _SH_ENSURE_GIT_SUFFIX
                 + r"""
+    PATCH=/workspace/.codesense_patch/codesense.patch
     echo "__CS_EVT__patch_check_started"
-    git -C /workspace/repo apply --check /workspace/.codesense_patch/codesense.patch || exit 205
-    echo "__CS_EVT__patch_check_completed"
-
-    echo "__CS_EVT__patch_apply_started"
-    git -C /workspace/repo apply /workspace/.codesense_patch/codesense.patch || exit 206
+    if git -C /workspace/repo apply --check "$PATCH" 2>/dev/null; then
+      echo "__CS_EVT__patch_check_completed"
+      echo "__CS_EVT__patch_apply_started"
+      git -C /workspace/repo apply "$PATCH" || exit 206
+    elif git -C /workspace/repo apply --check --ignore-whitespace "$PATCH" 2>/dev/null; then
+      echo "__CS_EVT__patch_check_completed (--ignore-whitespace fallback)"
+      echo "__CS_EVT__patch_apply_started"
+      git -C /workspace/repo apply --ignore-whitespace "$PATCH" || exit 206
+    else
+      # Strip trailing whitespace from context/removal lines and retry.
+      sed -e '/^ /s/[[:space:]]*$//' -e '/^-/s/[[:space:]]*$//' "$PATCH" > "${PATCH}.trimmed"
+      if git -C /workspace/repo apply --check "${PATCH}.trimmed" 2>/dev/null; then
+        echo "__CS_EVT__patch_check_completed (trailing-ws-trim fallback)"
+        echo "__CS_EVT__patch_apply_started"
+        git -C /workspace/repo apply "${PATCH}.trimmed" || exit 206
+      elif git -C /workspace/repo apply --check --ignore-whitespace "${PATCH}.trimmed" 2>/dev/null; then
+        echo "__CS_EVT__patch_check_completed (trailing-ws-trim + ignore-ws fallback)"
+        echo "__CS_EVT__patch_apply_started"
+        git -C /workspace/repo apply --ignore-whitespace "${PATCH}.trimmed" || exit 206
+      else
+        echo "__CS_EVT__patch_check_failed"
+        git -C /workspace/repo apply --check "$PATCH"
+        exit 205
+      fi
+    fi
     echo "__CS_EVT__patch_apply_completed"
     """
             )
