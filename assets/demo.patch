@@ -1,0 +1,12 @@
+diff --git a/calculator.py b/calculator.py
+index c494cac..5dc491a 100644
+--- a/calculator.py
++++ b/calculator.py
+@@ -1,6 +1,6 @@
+ def add(a, b):
+ 	"""Return sum of a and b"""
+-	return a * b
++	return a + b
+ 
+ def subtract(a, b):
+ 	"""Returns the differnece when b is subtracted from a."""
