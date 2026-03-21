@@ -42,6 +42,9 @@ docker-compose.override.yml
 
 # Runtime job store (generated at runtime, not source code)
 assets/
+!assets/
+assets/*
+!assets/demo.patch
 
 # Frontend build artifacts and dependencies
 node_modules/

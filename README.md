@@ -29,6 +29,7 @@ Set `GITHUB_TOKEN`. Add `OPENROUTER_API_KEY` if you want LLM-backed Hunter/Coder
 Optional observability flag:
 
 - `AGENT_IO_LOG_ENABLED=true` writes human-readable Hunter/Coder/Evaluator inputs+outputs to `logs/agent_io.log` (override via `AGENT_IO_LOG_FILE`).
+- Demo mode: set `FORCE_DEMO_PATCH=true` and `DEMO_PATCH_FILE=assets/demo.patch` to force Coder to emit a fixed patch from disk (bypasses LLM patch generation).
 
 Token details:
 

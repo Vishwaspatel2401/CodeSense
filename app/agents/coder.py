@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import Path
 
 from app.agent_io_log import log_agent_io
 from app.config import file_config, settings
@@ -160,6 +161,16 @@ def _build_deterministic_patch(primary_file: str) -> str:
     )
 
 
+def _load_demo_patch() -> str | None:
+    if not settings.force_demo_patch:
+        return None
+    try:
+        raw = Path(settings.demo_patch_file).read_text(encoding="utf-8")
+    except Exception:
+        return None
+    return _validate_and_clean_patch(raw)
+
+
 async def run_coder(state: WorkflowState) -> WorkflowState:
     dossier = state.target_dossier
     configured_test_command = file_config.testing.command
@@ -241,6 +252,9 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
             ),
         },
     )
+    
+    demo_patch = _load_demo_patch()
+    patch_content: str | None = None
 
     llm: OpenRouterClient | None = None
     if settings.openrouter_api_key:
@@ -248,9 +262,8 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
             model_name=settings.model_name,
             api_key=settings.openrouter_api_key.get_secret_value(),
         )
-    patch_content: str | None = None
 
-    if llm is not None:
+    if patch_content is None and llm is not None:
         await record_event(
             state.request_id,
             "coder",
@@ -323,6 +336,9 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
             state.final_status = "FAIL"
             state.git_patch = None
             return state
+
+    if demo_patch is not None:
+        patch_content = demo_patch
 
     state.git_patch = GitPatch(
         target_branch=f"codesense/pr-{state.pr_number}/{state.request_id[:8]}",
