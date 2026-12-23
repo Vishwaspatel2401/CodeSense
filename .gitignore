@@ -34,9 +34,6 @@ logs/
 # Claude internal
 .claude/
 
-# Tests
-tests/
-
 # Docker
 docker-compose.override.yml
 

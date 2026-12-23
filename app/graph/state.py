@@ -27,6 +27,27 @@ class GitPatch(BaseModel):
     target_branch: str
     patch_content: str
     test_command_to_run: str
+    # Marker patch used when no LLM is configured; it fixes nothing, so never propose it.
+    is_placeholder: bool = False
+
+
+class ChangedFile(BaseModel):
+    """One file as it was right after the patch was applied."""
+
+    path: str
+    mode: str
+    content_b64: str | None = None  # None means the patch deleted the file
+
+
+class TestedChange(BaseModel):
+    """The exact commit and file contents the evaluator tested."""
+
+    __test__ = False  # not a pytest class
+
+    head_sha: str
+    head_ref: str | None = None
+    head_repo_full_name: str | None = None
+    files: list[ChangedFile] = Field(default_factory=list)
 
 
 class EvaluatorLogs(BaseModel):
@@ -59,6 +80,8 @@ class WorkflowState(BaseModel):
     pr_head_file_bundle: str | None = None
     git_patch: GitPatch | None = None
     evaluator_logs: EvaluatorLogs | None = None
+    # Set only on PASS. Excluded from dumps so file contents stay out of the job store and API.
+    tested_change: TestedChange | None = Field(default=None, exclude=True)
 
 
 class WorkflowResult(BaseModel):

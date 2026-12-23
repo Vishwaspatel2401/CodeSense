@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 from urllib import error, parse, request
 
+from app.graph.state import ChangedFile
+
 
 logger = logging.getLogger("codesense.github_api")
 
@@ -123,6 +125,16 @@ class GitHubPRCheckoutResult:
     head_ref: str | None = None
     base_ref: str | None = None
     clone_url: str | None = None
+    head_repo_full_name: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+    http_status: int | None = None
+
+
+@dataclass(slots=True)
+class GitHubCommitCreateResult:
+    created: bool
+    commit_sha: str | None = None
     error_type: str | None = None
     error_message: str | None = None
     http_status: int | None = None
@@ -501,6 +513,7 @@ def _fetch_pr_checkout_sync(
         raw_head_repo if isinstance(raw_head_repo, dict) else {}
     )
     raw_clone_url = head_repo.get("clone_url")
+    raw_head_repo_name = head_repo.get("full_name")
 
     head_sha = raw_head_sha if isinstance(raw_head_sha, str) else None
     head_ref = raw_head_ref if isinstance(raw_head_ref, str) else None
@@ -520,6 +533,9 @@ def _fetch_pr_checkout_sync(
         head_ref=head_ref,
         base_ref=base_ref,
         clone_url=clone_url,
+        head_repo_full_name=(
+            raw_head_repo_name if isinstance(raw_head_repo_name, str) else None
+        ),
     )
 
 
@@ -1199,6 +1215,118 @@ async def create_draft_pr(
             },
         )
 
+    return result
+
+
+def _create_commit_sync(
+    *,
+    repo_full_name: str,
+    parent_sha: str,
+    files: list[ChangedFile],
+    message: str,
+    token: str,
+) -> GitHubCommitCreateResult:
+    """Commit ``files`` on top of ``parent_sha``. No branch points at the result yet."""
+    step = "start"
+
+    def call(method: str, path: str, body: dict[str, object] | None = None) -> dict:
+        nonlocal step
+        step = f"{method} {path}"
+        req = request.Request(
+            url=f"https://api.github.com/repos/{repo_full_name}/git/{path}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "codesense-poc",
+                "Content-Type": "application/json",
+            },
+            method=method,
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+        )
+        with request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        base_tree = call("GET", f"commits/{parent_sha}")["tree"]["sha"]
+        entries: list[dict[str, object]] = []
+        for f in files:
+            sha = None  # GitHub deletes the path when sha is null
+            if f.content_b64 is not None:
+                blob = {"content": f.content_b64, "encoding": "base64"}
+                sha = call("POST", "blobs", blob)["sha"]
+            entries.append({"path": f.path, "mode": f.mode, "type": "blob", "sha": sha})
+        tree = call("POST", "trees", {"base_tree": base_tree, "tree": entries})["sha"]
+        if tree == base_tree:
+            return GitHubCommitCreateResult(
+                created=False,
+                error_type="no_changes",
+                error_message="The patch does not change any files.",
+            )
+        commit = call(
+            "POST", "commits", {"message": message, "tree": tree, "parents": [parent_sha]}
+        )
+        return GitHubCommitCreateResult(created=True, commit_sha=commit["sha"])
+    except error.HTTPError as exc:
+        return GitHubCommitCreateResult(
+            created=False,
+            error_type="http_error",
+            error_message=f"GitHub returned HTTP {exc.code} for {step}.",
+            http_status=int(exc.code),
+        )
+    except (error.URLError, TimeoutError) as exc:
+        return GitHubCommitCreateResult(
+            created=False,
+            error_type="network_error",
+            error_message=f"Network error during {step}: {exc}",
+        )
+    except (ValueError, KeyError, TypeError):
+        return GitHubCommitCreateResult(
+            created=False,
+            error_type="unexpected_payload",
+            error_message=f"Unexpected GitHub response for {step}.",
+        )
+
+
+async def create_commit(
+    *,
+    repo_full_name: str,
+    parent_sha: str,
+    files: list[ChangedFile],
+    message: str,
+    token: str | None,
+) -> GitHubCommitCreateResult:
+    if not token:
+        result = GitHubCommitCreateResult(
+            created=False,
+            error_type="auth_missing_token",
+            error_message="GITHUB_TOKEN is not configured.",
+        )
+    else:
+        result = await asyncio.to_thread(
+            _create_commit_sync,
+            repo_full_name=repo_full_name,
+            parent_sha=parent_sha,
+            files=files,
+            message=message,
+            token=token,
+        )
+    logger.log(
+        logging.INFO if result.created else logging.WARNING,
+        "GitHub commit created" if result.created else "GitHub commit create failed",
+        extra={
+            "stage": "github_api_commit_create",
+            "status": "created" if result.created else "failed",
+            "data": {
+                "repo_full_name": repo_full_name,
+                "parent_sha": parent_sha,
+                "commit_sha": result.commit_sha,
+                "error_type": result.error_type,
+                "error_message": result.error_message,
+                "http_status": result.http_status,
+            },
+        },
+    )
     return result
 
 

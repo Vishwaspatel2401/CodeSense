@@ -3,6 +3,7 @@
 
 # --- local Python environment ---
 venv/
+.venv/
 *.pyc
 __pycache__/
 *.egg-info/

@@ -5,9 +5,10 @@ import logging
 import re
 from dataclasses import dataclass
 
-from app.graph.state import WorkflowState
+from app.graph.state import TestedChange, WorkflowState
 from app.integrations.github_api import (
     create_branch,
+    create_commit,
     create_draft_pr,
     fetch_pr_head,
     post_pr_comment,
@@ -15,6 +16,9 @@ from app.integrations.github_api import (
 )
 
 logger = logging.getLogger("codesense.pr_reporter")
+
+_MENTION_RE = re.compile("@codesense", re.IGNORECASE)
+_MAX_PATCH_IN_COMMENT = 50_000  # GitHub's comment limit is 65,536 characters
 
 
 @dataclass(slots=True)
@@ -36,10 +40,11 @@ def _build_report_body(
     state: WorkflowState,
     *,
     source_branch: str,
-    codesense_branch: str,
+    codesense_branch: str | None,
     draft_pr_created: bool,
     draft_pr_url: str | None,
     include_pr_automation: bool,
+    no_pr_reason: str | None = None,
 ) -> str:
     dossier = state.target_dossier
     patch = state.git_patch
@@ -47,7 +52,6 @@ def _build_report_body(
 
     primary_file = dossier.primary_file.filepath if dossier else "unknown"
     context_paths = [item.filepath for item in dossier.context_files] if dossier else []
-    branch = patch.target_branch if patch else codesense_branch
     test_command = patch.test_command_to_run if patch else "n/a"
     timing_items = sorted(state.stage_timings.items(), key=lambda item: item[0])
 
@@ -74,8 +78,7 @@ def _build_report_body(
             "",
             "### Coder",
             f"- Source PR branch: `{source_branch}`",
-            f"- CodeSense branch: `{codesense_branch}`",
-            f"- Target branch (patch contract): `{branch}`",
+            f"- CodeSense branch: `{codesense_branch or 'none'}`",
             f"- Test command: `{test_command}`",
         ]
     )
@@ -97,6 +100,8 @@ def _build_report_body(
         )
         if draft_pr_url:
             lines.append(f"- Draft PR link: {draft_pr_url}")
+        if no_pr_reason:
+            lines.append(f"- Why there is no draft PR: {no_pr_reason}")
 
     if evaluator_logs:
         lines.extend(
@@ -112,122 +117,143 @@ def _build_report_body(
     return "\n".join(lines)
 
 
-async def report_workflow_result(state: WorkflowState) -> ReportResult:
-    token = await resolve_token(state.installation_id)
+def _reason_not_to_open_pr(state: WorkflowState) -> str | None:
+    """Why this run must not open a draft PR, or None when it may."""
+    patch, tested = state.git_patch, state.tested_change
+    if state.final_status != "PASS":
+        return "the fix did not pass evaluation"
+    if patch is None:
+        return "there is no patch"
+    if patch.is_placeholder:
+        return "this is a placeholder patch (no LLM is configured), not a real fix"
+    if tested is None:
+        return "the tested files could not be recorded"
+    if not tested.files:
+        return "the patch does not change any files"
+    if (tested.head_repo_full_name or "").lower() != state.repo_full_name.lower():
+        return "the original PR comes from a fork, so its branch is not in this repository"
+    if not tested.head_ref:
+        return "the original PR branch is unknown"
+    return None
 
-    source_branch = "unknown"
-    base_branch = "main"
-    codesense_branch = state.git_patch.target_branch if state.git_patch else "n/a"
-    pr_head = await fetch_pr_head(
+
+def _patch_section(patch_content: str) -> str:
+    """The patch as a code block, for runs that passed but could not open a PR."""
+    if _MENTION_RE.search(patch_content) or len(patch_content) > _MAX_PATCH_IN_COMMENT:
+        return "\n\n### Patch\nToo long or not safe to show here; see the CodeSense dashboard."
+    longest = max((len(run) for run in re.findall(r"`+", patch_content)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"\n\n### Patch\n{fence}diff\n{patch_content}{fence}"
+
+
+async def _create_fix_branch(
+    state: WorkflowState, tested: TestedChange, token: str | None
+) -> tuple[str | None, str | None]:
+    """Commit the tested files, then point a new branch at them: ``(branch, error)``."""
+    commit = await create_commit(
         repo_full_name=state.repo_full_name,
-        pr_number=state.pr_number,
+        parent_sha=tested.head_sha,
+        files=tested.files,
+        message=f"CodeSense: proposed fix for PR #{state.pr_number}",
         token=token,
     )
+    if not commit.created or not commit.commit_sha:
+        return None, commit.error_message or "the commit could not be created"
 
-    if pr_head.found and pr_head.head_ref and pr_head.head_sha:
-        source_branch = pr_head.head_ref
-        if pr_head.base_ref:
-            base_branch = pr_head.base_ref
-        # Include request_id so each run gets a unique ref (avoids 422 from stale branch names).
-        short_id = re.sub(r"[^A-Za-z0-9]", "", state.request_id)[:8] or "run"
-        base_name = (
-            f"codesense/pr-{state.pr_number}/{short_id}-"
-            f"{_sanitize_branch_component(source_branch)}"
-        )
-
-        created_name = base_name
-        create_result = await create_branch(
+    # Include request_id so each run gets a unique ref (avoids 422 from stale branch names).
+    short_id = re.sub(r"[^A-Za-z0-9]", "", state.request_id)[:8] or "run"
+    base_name = (
+        f"codesense/pr-{state.pr_number}/{short_id}-"
+        f"{_sanitize_branch_component(tested.head_ref or '')}"
+    )
+    branch = await create_branch(
+        repo_full_name=state.repo_full_name,
+        branch_name=base_name,
+        sha=commit.commit_sha,
+        token=token,
+    )
+    # Rare collision: wait for GitHub consistency, then try suffixed names.
+    for idx in range(2, 5):
+        if branch.created or branch.error_type != "branch_exists_or_invalid_ref":
+            break
+        await asyncio.sleep(0.75 * idx)
+        branch = await create_branch(
             repo_full_name=state.repo_full_name,
-            branch_name=created_name,
-            sha=pr_head.head_sha,
+            branch_name=f"{base_name}-{idx}",
+            sha=commit.commit_sha,
             token=token,
         )
+    if not branch.created:
+        return None, branch.error_message or "the branch could not be created"
+    return branch.branch_name, None
 
-        # Rare collision: wait for GitHub consistency, then try suffixed names.
-        if not create_result.created and create_result.error_type == "branch_exists_or_invalid_ref":
-            for idx in range(2, 5):
-                await asyncio.sleep(0.75 * idx)
-                candidate = f"{base_name}-{idx}"
-                create_result = await create_branch(
-                    repo_full_name=state.repo_full_name,
-                    branch_name=candidate,
-                    sha=pr_head.head_sha,
-                    token=token,
-                )
-                if create_result.created:
-                    created_name = candidate
-                    break
 
-        if create_result.created:
-            codesense_branch = create_result.branch_name
-            if state.git_patch:
-                state.git_patch.target_branch = create_result.branch_name
+async def report_workflow_result(state: WorkflowState) -> ReportResult:
+    token = await resolve_token(state.installation_id)
+    tested = state.tested_change
 
-    draft_pr_created = False
+    source_branch = tested.head_ref if tested else None
+    if not source_branch:
+        pr_head = await fetch_pr_head(
+            repo_full_name=state.repo_full_name,
+            pr_number=state.pr_number,
+            token=token,
+        )
+        source_branch = pr_head.head_ref or "unknown"
+
+    codesense_branch: str | None = None
     draft_pr_url: str | None = None
+    draft_pr_created = False
+    no_pr_reason = _reason_not_to_open_pr(state)
 
-    # Initial report body used as draft PR description. The final comment body below includes
-    # draft-creation status and link (if available).
-    draft_body = _build_report_body(
-        state,
-        source_branch=source_branch,
-        codesense_branch=codesense_branch,
-        draft_pr_created=False,
-        draft_pr_url=None,
-        include_pr_automation=False,
-    )
+    if no_pr_reason is None and tested is not None:
+        codesense_branch, no_pr_reason = await _create_fix_branch(state, tested, token)
 
-    if codesense_branch not in ("n/a", "unknown"):
-        draft_title = f"[CodeSense] Draft fix proposal for PR #{state.pr_number}"
+    if codesense_branch:
+        if state.git_patch:
+            state.git_patch.target_branch = codesense_branch
         draft_result = await create_draft_pr(
             repo_full_name=state.repo_full_name,
-            title=draft_title,
-            body=draft_body,
+            title=f"[CodeSense] Draft fix proposal for PR #{state.pr_number}",
+            body=_build_report_body(
+                state,
+                source_branch=source_branch,
+                codesense_branch=codesense_branch,
+                draft_pr_created=False,
+                draft_pr_url=None,
+                include_pr_automation=False,
+            ),
             head_branch=codesense_branch,
-            base_branch=base_branch,
+            # Target the original PR's branch, so the draft shows only the fix.
+            base_branch=source_branch,
             token=token,
         )
-        if draft_result.created or draft_result.already_exists:
-            draft_pr_created = True
-            draft_pr_url = draft_result.html_url
-            logger.info(
-                "Draft PR ready",
-                extra={
-                    "request_id": state.request_id,
-                    "bug_id": state.bug_id,
-                    "stage": "pr_draft_created",
-                    "status": "success",
-                    "data": {
-                        "repo_full_name": state.repo_full_name,
-                        "source_pr_number": state.pr_number,
-                        "draft_pr_number": draft_result.number,
-                        "draft_pr_url": draft_result.html_url,
-                        "created_now": draft_result.created,
-                        "already_exists": draft_result.already_exists,
-                        "head_branch": codesense_branch,
-                        "base_branch": base_branch,
-                    },
+        draft_pr_created = draft_result.created or draft_result.already_exists
+        draft_pr_url = draft_result.html_url
+        if not draft_pr_created:
+            no_pr_reason = draft_result.error_message or "GitHub refused the draft PR"
+        logger.log(
+            logging.INFO if draft_pr_created else logging.WARNING,
+            "Draft PR ready" if draft_pr_created else "Draft PR creation failed",
+            extra={
+                "request_id": state.request_id,
+                "bug_id": state.bug_id,
+                "stage": "pr_draft_created",
+                "status": "success" if draft_pr_created else "failed",
+                "data": {
+                    "repo_full_name": state.repo_full_name,
+                    "source_pr_number": state.pr_number,
+                    "draft_pr_number": draft_result.number,
+                    "draft_pr_url": draft_pr_url,
+                    "already_exists": draft_result.already_exists,
+                    "head_branch": codesense_branch,
+                    "base_branch": source_branch,
+                    "error_type": draft_result.error_type,
+                    "error_message": draft_result.error_message,
+                    "http_status": draft_result.http_status,
                 },
-            )
-        else:
-            logger.warning(
-                "Draft PR creation failed",
-                extra={
-                    "request_id": state.request_id,
-                    "bug_id": state.bug_id,
-                    "stage": "pr_draft_created",
-                    "status": "failed",
-                    "data": {
-                        "repo_full_name": state.repo_full_name,
-                        "source_pr_number": state.pr_number,
-                        "head_branch": codesense_branch,
-                        "base_branch": base_branch,
-                        "error_type": draft_result.error_type,
-                        "error_message": draft_result.error_message,
-                        "http_status": draft_result.http_status,
-                    },
-                },
-            )
+            },
+        )
 
     body = _build_report_body(
         state,
@@ -236,7 +262,18 @@ async def report_workflow_result(state: WorkflowState) -> ReportResult:
         draft_pr_created=draft_pr_created,
         draft_pr_url=draft_pr_url,
         include_pr_automation=True,
+        no_pr_reason=no_pr_reason,
     )
+    # A comment that mentions the bot would start another job.
+    body = _MENTION_RE.sub("CodeSense", body)
+    patch = state.git_patch
+    if (
+        state.final_status == "PASS"
+        and not draft_pr_created
+        and patch is not None
+        and not patch.is_placeholder
+    ):
+        body += _patch_section(patch.patch_content)
 
     result = await post_pr_comment(
         repo_full_name=state.repo_full_name,
