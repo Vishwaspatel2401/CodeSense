@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, ValidationError
 from app.agent_io_log import log_agent_io
 from app.config import SandboxConfig, file_config, settings
 from app.events import record_event
-from app.graph.state import EvaluatorLogs, GitPatch, WorkflowState
+from app.graph.state import EvaluatorLogs, GitPatch, TestedChange, WorkflowState
 from app.integrations.github_api import resolve_token
 from app.integrations.llm_client import LLMClientError, OpenRouterClient
 from app.services.docker_executor import execute_patch_in_sandbox
@@ -228,6 +228,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     configured_test_command = file_config.testing.command
     sandbox_config = file_config.sandbox
     patch = state.git_patch
+    state.tested_change = None
     token = await resolve_token(state.installation_id)
 
     logger.info(
@@ -397,6 +398,13 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     if sandbox_result.success:
         state.final_status = "PASS"
         state.evaluator_logs = None
+        if sandbox_result.changed_files is not None and sandbox_result.head_sha:
+            state.tested_change = TestedChange(
+                head_sha=sandbox_result.head_sha,
+                head_ref=sandbox_result.head_ref,
+                head_repo_full_name=sandbox_result.head_repo_full_name,
+                files=sandbox_result.changed_files,
+            )
         out = _truncate_log(sandbox_result.stdout or "")
         err = _truncate_log(sandbox_result.stderr or "")
         await record_event(

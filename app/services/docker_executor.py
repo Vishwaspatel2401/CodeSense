@@ -40,6 +40,7 @@ from app.config import (
     settings,
 )
 from app.events import record_event
+from app.graph.state import ChangedFile
 from app.integrations.github_api import fetch_pr_checkout
 from app.services.stack_detector import StackConfig, detect_all_stacks
 
@@ -196,6 +197,11 @@ class SandboxExecutionResult:
     error_message: str | None = None
     error_classification: str | None = None
     failed_step_id: str | None = None
+    # What was tested: the PR commit, plus the files the patch changed (None = not recorded).
+    head_sha: str | None = None
+    head_ref: str | None = None
+    head_repo_full_name: str | None = None
+    changed_files: list[ChangedFile] | None = None
 
 
 def _truncate(text: str, *, limit: int | None = None) -> str:
@@ -350,6 +356,53 @@ def _exec_sh_in_container(
     return v
 
 
+def _capture_changed_files(container: Any) -> list[ChangedFile]:
+    """
+    Read back the files the patch changed. Call right after ``git apply`` and before any PR
+    code runs, so files that the tests write are not included.
+
+    Reads through the container because the host may not see the bind mount (see
+    :func:`_put_codesense_patch_into_workspace`). Uses a copy of the git index, so the tests
+    still see an ordinary uncommitted change.
+    """
+
+    def run(script: str, *args: str) -> bytes:
+        res = container.exec_run(
+            ["sh", "-c", script, "sh", *args],
+            workdir="/workspace/repo",
+            environment={"GIT_INDEX_FILE": "/workspace/.codesense_patch/index"},
+            demux=True,
+        )
+        out, err = res.output
+        if res.exit_code != 0:
+            detail = (err or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git exited {res.exit_code}: {detail[:500]}")
+        return out or b""
+
+    # -f: the patch may add a file that .gitignore matches.
+    listing = run(
+        'cp .git/index "$GIT_INDEX_FILE" && git add -A -f && '
+        "git diff-index --cached --no-renames -z HEAD"
+    )
+    # Format: ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0" per file.
+    fields = listing.decode("utf-8").split("\0")[:-1]
+    files: list[ChangedFile] = []
+    for meta, path in zip(fields[::2], fields[1::2], strict=True):
+        old_mode, new_mode, _old_sha, new_sha, status = meta.lstrip(":").split(" ")
+        if status == "D":
+            files.append(ChangedFile(path=path, mode=old_mode))
+            continue
+        content = run('git cat-file blob "$1"', new_sha)
+        files.append(
+            ChangedFile(
+                path=path,
+                mode=new_mode,
+                content_b64=base64.b64encode(content).decode("ascii"),
+            )
+        )
+    return files
+
+
 def _run_cmd(
     args: list[str], *, cwd: Path, timeout_seconds: int
 ) -> tuple[int, str, str]:
@@ -397,6 +450,7 @@ def _result(
     error_type: str | None = None,
     error_message: str | None = None,
     failed_step_id: str | None = None,
+    changed_files: list[ChangedFile] | None = None,
 ) -> SandboxExecutionResult:
     return SandboxExecutionResult(
         success=success,
@@ -408,6 +462,7 @@ def _result(
         error_message=error_message,
         error_classification=_classify_error(error_type),
         failed_step_id=failed_step_id,
+        changed_files=changed_files,
     )
 
 
@@ -1116,6 +1171,17 @@ def _execute_sync(
 
             emit({"message": "patch: patch apply completed (repo is patched)."})
 
+            changed_files: list[ChangedFile] | None = None
+            try:
+                changed_files = _capture_changed_files(job_container)
+            except Exception as exc:
+                # Tests can still run, but without this record no PR will be opened.
+                logger.warning(
+                    "Could not record patched files",
+                    extra={"request_id": request_id, "bug_id": bug_id, "error": str(exc)},
+                )
+                emit({"message": f"patch: could not record patched files: {exc}"})
+
             if llm_plan_steps:
                 emit(
                     {
@@ -1171,6 +1237,7 @@ def _execute_sync(
                     stdout=combined_stdout,
                     stderr=stderr,
                     start=start,
+                    changed_files=changed_files,
                 )
 
             # ── Stack detection after patch ────────────────────────────────
@@ -1261,6 +1328,7 @@ def _execute_sync(
                     if overall_success
                     else f"Failed stacks: {', '.join(failing.keys())}"
                 ),
+                changed_files=changed_files,
             )
 
         finally:
@@ -1409,6 +1477,9 @@ async def execute_patch_in_sandbox(
             emit_event=emit_event,
             llm_plan_steps=llm_plan_steps,
         )
+        result.head_sha = checkout.head_sha
+        result.head_ref = checkout.head_ref
+        result.head_repo_full_name = checkout.head_repo_full_name
 
         logger.info(
             "Sandbox execution finished",

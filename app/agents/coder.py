@@ -255,6 +255,7 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
     
     demo_patch = _load_demo_patch()
     patch_content: str | None = None
+    is_placeholder = False
 
     llm: OpenRouterClient | None = None
     if settings.openrouter_api_key:
@@ -332,6 +333,7 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
                 data={"message": "No LLM configured — using deterministic POC patch."},
             )
             patch_content = _build_deterministic_patch(primary_file=primary_file)
+            is_placeholder = True
         else:
             state.final_status = "FAIL"
             state.git_patch = None
@@ -339,11 +341,13 @@ async def run_coder(state: WorkflowState) -> WorkflowState:
 
     if demo_patch is not None:
         patch_content = demo_patch
+        is_placeholder = False
 
     state.git_patch = GitPatch(
         target_branch=f"codesense/pr-{state.pr_number}/{state.request_id[:8]}",
         patch_content=patch_content,
         test_command_to_run="auto",  # stack_detector resolves the actual command at runtime
+        is_placeholder=is_placeholder,
     )
 
     await record_event(
