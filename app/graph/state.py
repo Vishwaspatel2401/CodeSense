@@ -68,7 +68,10 @@ class WorkflowState(BaseModel):
     attempt_count: int = 0
     max_attempts: int = 2
     current_stage: str = "queued"
-    final_status: Literal["PENDING", "PASS", "FAIL"] = "PENDING"
+    final_status: Literal["PENDING", "PASS", "FAIL", "UNVERIFIED"] = "PENDING"
+    # UNVERIFIED: nothing broke, but no test proves the fix. The reason is for people to read.
+    verdict_reason: str | None = None
+    fixed_tests: list[str] = Field(default_factory=list)
     stage_timings: dict[str, float] = Field(default_factory=dict)
 
     installation_id: int | None = None
@@ -80,7 +83,7 @@ class WorkflowState(BaseModel):
     pr_head_file_bundle: str | None = None
     git_patch: GitPatch | None = None
     evaluator_logs: EvaluatorLogs | None = None
-    # Set only on PASS. Excluded from dumps so file contents stay out of the job store and API.
+    # Set on PASS and UNVERIFIED. Excluded from dumps so file contents stay out of the job store and API.
     tested_change: TestedChange | None = Field(default=None, exclude=True)
 
 

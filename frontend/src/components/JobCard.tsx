@@ -11,6 +11,8 @@ function outcomeClass(finalStatus: string): string {
     return "text-emerald-400 ring-emerald-500/30 bg-emerald-500/10";
   if (u === "FAIL" || u === "ERROR")
     return "text-red-400 ring-red-500/30 bg-red-500/10";
+  if (u === "UNVERIFIED")
+    return "text-amber-400 ring-amber-500/30 bg-amber-500/10";
   return "text-slate-400 ring-surface-border bg-slate-800/50";
 }
 

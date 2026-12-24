@@ -107,6 +107,9 @@ async def _llm_sandbox_run_plan(
         f"GitHub PR diff / path list:\n{diff}\n\n"
         "The repo at /workspace/repo is already checked out at PR HEAD and the coder's unified diff "
         "has been applied (`git apply`). Output shell steps for setup/tests only — do not re-apply the patch.\n"
+        "All steps run twice, on the code without the patch and then with it, and the pytest results "
+        "are compared. Only tests already in the repo count: do not create or edit test files. Run "
+        "pytest once per step, and do not hide failures (no `|| true`, no pipes).\n"
         'Reply JSON only: {"steps":[{"id":"setup","run":"..."},{"id":"test","run":"..."}],"rationale":"..."}\n'
         f"Each `run`: `set -e`, cwd `/workspace/repo`. Max {_MAX_PLAN_STEPS} steps; "
         f"each run ≤ {_MAX_STEP_RUN} chars. Run install/dependency steps before tests when needed.\n"
@@ -229,6 +232,8 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     sandbox_config = file_config.sandbox
     patch = state.git_patch
     state.tested_change = None
+    state.verdict_reason = None
+    state.fixed_tests = []
     token = await resolve_token(state.installation_id)
 
     logger.info(
@@ -379,7 +384,7 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
         "evaluator",
         "thinking",
         data={
-            "message": "Running clone + patch apply + tests (Docker).",
+            "message": "Running clone + patch, then the tests without and with the patch (Docker).",
         },
     )
 
@@ -396,7 +401,9 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
     )
 
     if sandbox_result.success:
-        state.final_status = "PASS"
+        state.fixed_tests = sandbox_result.fixed_tests
+        state.final_status = "PASS" if state.fixed_tests else "UNVERIFIED"
+        state.verdict_reason = sandbox_result.unverified_reason
         state.evaluator_logs = None
         if sandbox_result.changed_files is not None and sandbox_result.head_sha:
             state.tested_change = TestedChange(
@@ -413,6 +420,8 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
             "sandbox_log",
             data={
                 "success": True,
+                "verdict": state.final_status,
+                "reason": state.verdict_reason,
                 "exit_code": sandbox_result.exit_code,
                 "duration_ms": sandbox_result.duration_ms,
                 "stdout": out,
@@ -425,10 +434,10 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
                 "request_id": state.request_id,
                 "bug_id": state.bug_id,
                 "stage": "evaluator_output",
-                "status": "passed",
+                "status": state.final_status.lower(),
                 "data": {
                     "attempt_count": state.attempt_count,
-                    "result": "PASS",
+                    "result": state.final_status,
                     "test_command": patch.test_command_to_run,
                     "exit_code": sandbox_result.exit_code,
                     "duration_ms": sandbox_result.duration_ms,
@@ -441,9 +450,9 @@ async def run_evaluator(state: WorkflowState) -> WorkflowState:
             request_id=state.request_id,
             bug_id=state.bug_id,
             payload={
-                "status": "passed",
+                "status": state.final_status.lower(),
                 "attempt_count": state.attempt_count,
-                "result": "PASS",
+                "result": state.final_status,
                 "exit_code": sandbox_result.exit_code,
                 "duration_ms": sandbox_result.duration_ms,
                 "test_command": patch.test_command_to_run,

@@ -6,14 +6,38 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
+import signal
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from urllib import error
 
 REPO = "me/shop"
+
+# A tiny repo with one bug, a test that shows it, and the fix.
+FIX = (
+    "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n"
+    "@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a * b\n+    return a + b\n"
+)
+ORIGINAL = b"def add(a, b):\n    return a * b\n"
+FIXED = b"def add(a, b):\n    return a + b\n"
+
+
+def git(cwd, *args) -> str:
+    cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args]
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+TEST_FILE = "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+PYTEST = f"{sys.executable} -m pytest -q -p no:cacheprovider"
+
+
+def write_command(repo: Path, command: str) -> None:
+    (repo / "codesense.yaml").write_text(json.dumps({"testing": {"command": command}}))
 
 
 class _Response(io.BytesIO):
@@ -116,9 +140,10 @@ class FakeDocker:
 
     def __init__(self, workspace: Path) -> None:
         self.workspace = workspace
+        self.starts = 0
         workspace.mkdir()
         self.images = SimpleNamespace(get=lambda _image: None)
-        self.containers = SimpleNamespace(run=lambda **_kw: FakeContainer(workspace))
+        self.containers = SimpleNamespace(run=lambda **_kw: FakeContainer(self))
 
     def close(self) -> None:
         pass
@@ -127,8 +152,10 @@ class FakeDocker:
 class FakeContainer:
     id = "fake"
 
-    def __init__(self, workspace: Path) -> None:
-        self._ws = workspace
+    def __init__(self, docker: FakeDocker) -> None:
+        self._docker = docker
+        self._ws = docker.workspace
+        self._proc: subprocess.Popen | None = None
         self._execs: list[tuple] = []
         self._codes: dict[int, int] = {}
         self.client = SimpleNamespace(api=self)
@@ -143,10 +170,22 @@ class FakeContainer:
         else:
             env.update(e.split("=", 1) for e in environment or [])
         env = {k: local(v) if k not in ("PATH", "HOME") else v for k, v in env.items()}
-        proc = subprocess.run(
-            [local(c) for c in cmd], cwd=local(workdir), env=env, capture_output=True, timeout=30
+        self._proc = subprocess.Popen(
+            [local(c) for c in cmd],
+            cwd=local(workdir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-        return proc.returncode, proc.stdout, proc.stderr
+        out, err = self._proc.communicate(timeout=30)
+        return self._proc.returncode, out, err
+
+    def kill(self) -> None:
+        os.killpg(self._proc.pid, signal.SIGKILL)
+
+    def start(self) -> None:
+        self._docker.starts += 1
 
     def put_archive(self, _path: str, data: bytes) -> bool:
         with tarfile.open(fileobj=io.BytesIO(data)) as tf:

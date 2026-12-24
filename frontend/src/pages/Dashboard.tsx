@@ -43,6 +43,7 @@ export function Dashboard() {
     const fail = jobs.filter(
       (j) =>
         j.status === "completed" &&
+        j.final_status !== "UNVERIFIED" &&
         (j.workflow_success === false || j.final_status === "FAIL"),
     ).length;
     return { running, queued, pass, fail };
