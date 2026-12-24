@@ -32,6 +32,9 @@ CODER_SYSTEM_PROMPT = (
     "context (leading space) must match the **content after the `| `** exactly — punctuation, "
     "trailing spaces, LFs.  The GitHub base→head excerpt is pre-PR: do **not** copy '-' or context "
     "from it; use the head bundle only.\n\n"
+    "Fix the source code only. Do not add or change tests, conftest.py, or test settings "
+    "(pytest.ini, pyproject.toml, setup.cfg, tox.ini, codesense.yaml): such a patch is never "
+    "accepted as a fix.\n\n"
     "CodeSense applies the patch with `git apply` on a fresh clone at PR HEAD. "
     "Do not rely on server-side patch repairs."
 )

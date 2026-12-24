@@ -134,6 +134,9 @@ async def run_workflow(state: WorkflowState) -> WorkflowResult:
 
         if state.final_status == "PASS":
             return WorkflowResult(state=state, success=True)
+        if state.final_status == "UNVERIFIED":
+            # Another attempt can't help: the repo has no test that shows the bug.
+            return WorkflowResult(state=state, success=False)
 
         if state.attempt_count < state.max_attempts:
             await record_event(

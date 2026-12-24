@@ -20,20 +20,28 @@ export function DockerLogs({ events }: { events: StreamEventPayload[] }) {
     <div className="max-h-[min(28rem,55vh)] space-y-3 overflow-y-auto pr-1">
       {logs.map((e, i) => {
         const d = e.data;
-        const success = d.success === true;
+        const verdict =
+          typeof d.verdict === "string" ? d.verdict : d.success === true ? "PASS" : "FAIL";
+        const success = verdict === "PASS";
+        const unverified = verdict === "UNVERIFIED";
         return (
           <article
             key={`${e.timestamp}-${i}`}
             className={`rounded-lg border p-3 text-xs font-mono ${
               success
                 ? "border-emerald-500/30 bg-emerald-500/5"
-                : "border-red-500/30 bg-red-500/5"
+                : unverified
+                  ? "border-amber-500/30 bg-amber-500/5"
+                  : "border-red-500/30 bg-red-500/5"
             }`}
           >
             <div className="mb-2 flex flex-wrap gap-2 text-slate-400">
               <span className="font-semibold text-slate-300">
-                {success ? "PASS" : "FAIL"}
+                {verdict}
               </span>
+              {typeof d.reason === "string" && (
+                <span className="text-amber-400">{d.reason}</span>
+              )}
               {typeof d.exit_code === "number" && (
                 <span>exit {d.exit_code}</span>
               )}

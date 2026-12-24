@@ -19,6 +19,7 @@ logger = logging.getLogger("codesense.pr_reporter")
 
 _MENTION_RE = re.compile("@codesense", re.IGNORECASE)
 _MAX_PATCH_IN_COMMENT = 50_000  # GitHub's comment limit is 65,536 characters
+_MAX_TESTS_IN_COMMENT = 10
 
 
 @dataclass(slots=True)
@@ -34,6 +35,11 @@ def _sanitize_branch_component(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._/-]+", "-", value.strip())
     cleaned = cleaned.strip("-/. ")
     return cleaned or "source"
+
+
+def _plain(text: str) -> str:
+    """Text for inside backticks. Test names come from the PR, so they must not add markdown."""
+    return re.sub(r"[`\s]+", " ", text)[:1000]
 
 
 def _build_report_body(
@@ -83,6 +89,15 @@ def _build_report_body(
         ]
     )
 
+    if state.fixed_tests:
+        shown = [f"- `{_plain(name)}`" for name in state.fixed_tests[:_MAX_TESTS_IN_COMMENT]]
+        hidden = len(state.fixed_tests) - len(shown)
+        lines.extend(["", "### Tests that failed before the patch and pass now", *shown])
+        if hidden:
+            lines.append(f"- and {hidden} more")
+    if state.verdict_reason:
+        lines.extend(["", "### Not verified", f"`{_plain(state.verdict_reason)}`"])
+
     lines.extend(["", "### Stage Timings"])
     if timing_items:
         for key, ms in timing_items:
@@ -120,12 +135,14 @@ def _build_report_body(
 def _reason_not_to_open_pr(state: WorkflowState) -> str | None:
     """Why this run must not open a draft PR, or None when it may."""
     patch, tested = state.git_patch, state.tested_change
-    if state.final_status != "PASS":
+    if state.final_status not in ("PASS", "UNVERIFIED"):
         return "the fix did not pass evaluation"
+    if patch is not None and patch.is_placeholder:
+        return "this is a placeholder patch (no LLM is configured), not a real fix"
+    if state.final_status == "UNVERIFIED":
+        return "the fix is not proven, so please check the patch yourself"
     if patch is None:
         return "there is no patch"
-    if patch.is_placeholder:
-        return "this is a placeholder patch (no LLM is configured), not a real fix"
     if tested is None:
         return "the tested files could not be recorded"
     if not tested.files:
@@ -138,7 +155,7 @@ def _reason_not_to_open_pr(state: WorkflowState) -> str | None:
 
 
 def _patch_section(patch_content: str) -> str:
-    """The patch as a code block, for runs that passed but could not open a PR."""
+    """The patch as a code block, for runs that passed or could not be verified but have no PR."""
     if _MENTION_RE.search(patch_content) or len(patch_content) > _MAX_PATCH_IN_COMMENT:
         return "\n\n### Patch\nToo long or not safe to show here; see the CodeSense dashboard."
     longest = max((len(run) for run in re.findall(r"`+", patch_content)), default=0)
@@ -268,7 +285,7 @@ async def report_workflow_result(state: WorkflowState) -> ReportResult:
     body = _MENTION_RE.sub("CodeSense", body)
     patch = state.git_patch
     if (
-        state.final_status == "PASS"
+        state.final_status in ("PASS", "UNVERIFIED")
         and not draft_pr_created
         and patch is not None
         and not patch.is_placeholder

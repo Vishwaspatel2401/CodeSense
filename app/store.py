@@ -37,7 +37,7 @@ class JobRecord:
     current_stage: str
     created_at: datetime
     updated_at: datetime
-    final_status: str  # PENDING, PASS, FAIL
+    final_status: str  # PENDING, PASS, FAIL, UNVERIFIED
     installation_id: int | None = None
     state: WorkflowState | None = None
     events: list[StreamEvent] = field(default_factory=list)

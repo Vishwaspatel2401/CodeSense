@@ -9,6 +9,9 @@ when you start ``uvicorn`` locally.
 The job sandbox container tails ``/workspace/codesense_sandbox.log`` as PID1; each ``docker exec``
 tees clone/patch/test output into that file so ``docker logs <container>`` matches the API stream.
 
+The tests run twice with the same commands: on the untouched PR code, then on the patched code.
+``app/services/verdict.py`` compares the two runs.
+
 After clone + patch, YAML from the repo (``codesense.yaml``, ``docker-compose*.yml``, etc.) can be
 sent to the LLM to infer per-stack test commands when ``OPENROUTER_API_KEY`` is set. Otherwise:
 patch override → repo ``codesense.yaml`` → stack detection.
@@ -26,7 +29,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -43,6 +46,7 @@ from app.events import record_event
 from app.graph.state import ChangedFile
 from app.integrations.github_api import fetch_pr_checkout
 from app.services.stack_detector import StackConfig, detect_all_stacks
+from app.services.verdict import Results, judge, parse_junit
 
 logger = logging.getLogger("codesense.docker_executor")
 
@@ -54,6 +58,13 @@ SANDBOX_ROLE_LABEL = "codesense.role"
 # (otherwise only ``docker exec`` streams to the API and Docker Desktop stays empty).
 SANDBOX_CONSOLE_LOG_NAME = "codesense_sandbox.log"
 SANDBOX_CONSOLE_LOG_PATH = f"/workspace/{SANDBOX_CONSOLE_LOG_NAME}"
+
+# Two copies of the repo take turns at /workspace/repo, so both runs see the same paths.
+_ORIGINAL_COPY = "/workspace/.codesense_original"
+_PATCHED_COPY = "/workspace/.codesense_patched"
+_REPORT_DIR = "/workspace/.codesense_reports"
+_MAX_REPORT_BYTES = 20_000_000
+_MAX_BEFORE_LOG_CHARS = 20_000
 
 # Shared shell preamble for clone/patch ``docker exec`` scripts (ensure git in minimal images).
 _SH_ENSURE_GIT_PREFIX = r"""
@@ -202,6 +213,10 @@ class SandboxExecutionResult:
     head_ref: str | None = None
     head_repo_full_name: str | None = None
     changed_files: list[ChangedFile] | None = None
+    # ``success`` only means the commands exited 0 and nothing got worse. The fix is proven
+    # only when ``fixed_tests`` is not empty; otherwise ``unverified_reason`` says why.
+    fixed_tests: list[str] = field(default_factory=list)
+    unverified_reason: str | None = None
 
 
 def _truncate(text: str, *, limit: int | None = None) -> str:
@@ -356,6 +371,55 @@ def _exec_sh_in_container(
     return v
 
 
+def _container_sh(
+    container: Any,
+    script: str,
+    *args: str,
+    workdir: str = "/workspace",
+    environment: dict[str, str] | None = None,
+) -> bytes:
+    """Run one of our own short scripts in the container; return stdout or raise."""
+    res = container.exec_run(
+        ["sh", "-c", script, "sh", *args], workdir=workdir, environment=environment, demux=True
+    )
+    out, err = res.output
+    if res.exit_code != 0:
+        detail = (err or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"sandbox script exited {res.exit_code}: {detail[:500]}")
+    return out or b""
+
+
+def _paths(listing: bytes) -> set[str]:
+    return {p.decode("utf-8", errors="replace") for p in listing.split(b"\0") if p}
+
+
+def _read_reports(container: Any, phase: str, command_count: int) -> Results:
+    """Collect the pytest reports of one run. A missing or broken report counts as no results."""
+    results: Results = {}
+    for index in range(command_count):
+        try:
+            xml = _container_sh(
+                container,
+                'test ! -f "$1" || head -c "$2" "$1"',
+                f"{_REPORT_DIR}/{phase}/{index}.xml",
+                str(_MAX_REPORT_BYTES),
+            )
+            if xml:
+                results.update(parse_junit(xml, index))
+        except (RuntimeError, ValueError) as exc:
+            logger.warning("Could not read test report", extra={"error": str(exc)})
+    return results
+
+
+def _pytest_report_env(phase: str, index: int) -> dict[str, str]:
+    """Make any pytest started by the command also write a machine-readable report."""
+    return {
+        "PYTEST_ADDOPTS": (
+            f"--junitxml={_REPORT_DIR}/{phase}/{index}.xml -o junit_family=xunit1"
+        )
+    }
+
+
 def _capture_changed_files(container: Any) -> list[ChangedFile]:
     """
     Read back the files the patch changed. Call right after ``git apply`` and before any PR
@@ -367,17 +431,13 @@ def _capture_changed_files(container: Any) -> list[ChangedFile]:
     """
 
     def run(script: str, *args: str) -> bytes:
-        res = container.exec_run(
-            ["sh", "-c", script, "sh", *args],
+        return _container_sh(
+            container,
+            script,
+            *args,
             workdir="/workspace/repo",
             environment={"GIT_INDEX_FILE": "/workspace/.codesense_patch/index"},
-            demux=True,
         )
-        out, err = res.output
-        if res.exit_code != 0:
-            detail = (err or b"").decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"git exited {res.exit_code}: {detail[:500]}")
-        return out or b""
 
     # -f: the patch may add a file that .gitignore matches.
     listing = run(
@@ -425,7 +485,12 @@ def _classify_error(error_type: str | None) -> str | None:
     infra_errors = {"docker_sdk_missing", "docker_error", "checkout_failed"}
     scm_errors = {"git_clone_failed", "git_fetch_failed", "git_checkout_failed"}
     patch_errors = {"patch_check_failed", "patch_apply_failed"}
-    runtime_errors = {"container_error", "test_command_failed", "evaluator_step_exec_failed"}
+    runtime_errors = {
+        "container_error",
+        "test_command_failed",
+        "tests_got_worse",
+        "evaluator_step_exec_failed",
+    }
 
     if error_type in timeout_errors:
         return "timeout"
@@ -451,6 +516,8 @@ def _result(
     error_message: str | None = None,
     failed_step_id: str | None = None,
     changed_files: list[ChangedFile] | None = None,
+    fixed_tests: list[str] | None = None,
+    unverified_reason: str | None = None,
 ) -> SandboxExecutionResult:
     return SandboxExecutionResult(
         success=success,
@@ -463,6 +530,8 @@ def _result(
         error_classification=_classify_error(error_type),
         failed_step_id=failed_step_id,
         changed_files=changed_files,
+        fixed_tests=fixed_tests or [],
+        unverified_reason=unverified_reason,
     )
 
 
@@ -630,6 +699,7 @@ def _run_container_for_stack(
     job_container: Any | None = None,
     emit_event: Callable[[dict[str, Any]], None] | None = None,
     exec_mirror_log_path: str | None = None,
+    environment: dict[str, str] | None = None,
 ) -> SandboxExecutionResult:
     """
     Run tests for one stack in either a dedicated short-lived container (legacy)
@@ -684,7 +754,7 @@ def _run_container_for_stack(
                 job_container,
                 test_script,
                 workdir=effective_workdir,
-                environment=None,
+                environment=environment,
                 timeout_seconds=int(sandbox.timeout_seconds),
                 emit=emit,
                 scm_markers={},
@@ -842,6 +912,129 @@ def _run_container_for_stack(
         )
 
 
+def _run_plan_steps(
+    job_container: Any,
+    steps: list[tuple[str, str]],
+    *,
+    phase: str,
+    timeout_seconds: int,
+    emit: Callable[[dict[str, Any]], None],
+    request_id: str,
+    bug_id: str,
+) -> SandboxExecutionResult:
+    """
+    Run the LLM's steps. With the patch, stop at the first failure. Without it ("before"),
+    failures are expected, so keep going unless the step timed out.
+    """
+    start = time.perf_counter()
+    log = ""
+    first_failure: dict[str, Any] = {}
+    emit({"message": f"llm_plan: running {len(steps)} evaluator-planned step(s)."})
+    for index, (step_id, step_run) in enumerate(steps):
+        emit({"message": f"llm_plan: step {step_id!r} start."})
+        try:
+            code, chunk = _exec_sh_in_container(
+                job_container,
+                f"set -e\nexport CI=1\n{step_run.strip()}",
+                workdir="/workspace/repo",
+                environment=_pytest_report_env(phase, index),
+                timeout_seconds=timeout_seconds,
+                emit=emit,
+                scm_markers={},
+                request_id=request_id,
+                bug_id=bug_id,
+                mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
+            )
+        except Exception as exc:
+            return _result(
+                success=False,
+                exit_code=98,
+                stdout=f"{log}\n=== step {step_id} ===\nexec error: {exc}\n",
+                stderr="",
+                start=start,
+                error_type="evaluator_step_exec_failed",
+                error_message=f"Plan step {step_id} exec failed.",
+                failed_step_id=step_id,
+            )
+        log += f"\n{'=' * 40}\n=== step: {step_id} ===\n{chunk}"
+        if code != 0:
+            first_failure = first_failure or {
+                "exit_code": code,
+                "error_type": "test_command_failed",
+                "error_message": f"Plan step {step_id} exited {code}.",
+                "failed_step_id": step_id,
+            }
+            if phase == "after" or code == 97:
+                break
+    return _result(
+        success=not first_failure,
+        stdout=log,
+        stderr="",
+        start=start,
+        **(first_failure or {"exit_code": 0}),
+    )
+
+
+def _run_stacks(
+    job_container: Any,
+    stacks: list[StackConfig],
+    *,
+    phase: str,
+    repo_root: Path,
+    merged_config: FileConfig,
+    raw_yaml: dict | None,
+    test_command: str,
+    emit: Callable[[dict[str, Any]], None],
+    request_id: str,
+    bug_id: str,
+    repo_full_name: str,
+) -> SandboxExecutionResult:
+    """Run each detected stack's test command (no LLM involved) and combine the results."""
+    start = time.perf_counter()
+    log = ""
+    failing: dict[str, SandboxExecutionResult] = {}
+    for index, stack in enumerate(stacks):
+        label = _stack_label(stack)
+        full_cmd, cmd_source = _resolve_stack_full_command(
+            stack, merged_config, raw_yaml, test_command, None
+        )
+        emit({"message": f"commands: {label} ({cmd_source}) -> {full_cmd}"})
+        emit({"message": f"tests: starting {label}."})
+        r = _run_container_for_stack(
+            stack,
+            repo_root,
+            merged_config,
+            raw_yaml,
+            test_command,
+            None,
+            request_id,
+            bug_id,
+            repo_full_name,
+            job_container=job_container,
+            emit_event=emit,
+            exec_mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
+            environment=_pytest_report_env(phase, index),
+        )
+        emit(
+            {"message": f"tests: finished {label} (success={r.success}, exit_code={r.exit_code})."}
+        )
+        log += f"\n{'=' * 60}\n=== {label} ===\n{'=' * 60}\n{r.stdout}"
+        if not r.success:
+            failing[label] = r
+            if r.exit_code == 97:  # timed out, so the container is gone
+                break
+    first = next(iter(failing.values()), None)
+    return _result(
+        success=first is None,
+        exit_code=first.exit_code if first else 0,
+        stdout=log,
+        stderr="",
+        start=start,
+        error_type=first.error_type if first else None,
+        error_message=f"Failed stacks: {', '.join(failing)}" if first else None,
+    )
+
+
 def _execute_sync(
     *,
     request_id: str,
@@ -958,6 +1151,9 @@ def _execute_sync(
                 + _SH_PATCH_GIT_INSTALL_ELSE
                 + _SH_ENSURE_GIT_SUFFIX
                 + r"""
+    # Keep an untouched copy, so the tests can also run without the patch.
+    rm -rf /workspace/.codesense_original
+    cp -a /workspace/repo /workspace/.codesense_original
     PATCH=/workspace/.codesense_patch/codesense.patch
     echo "__CS_EVT__patch_check_started"
     if git -C /workspace/repo apply --check "$PATCH" 2>/dev/null; then
@@ -1182,153 +1378,140 @@ def _execute_sync(
                 )
                 emit({"message": f"patch: could not record patched files: {exc}"})
 
-            if llm_plan_steps:
+            stacks: list[StackConfig] = []
+            if not llm_plan_steps:
+                stacks = detect_all_stacks(repo_root)
+                if not stacks:
+                    return _result(
+                        success=False,
+                        exit_code=99,
+                        stdout=stdout,
+                        stderr=stderr,
+                        start=start,
+                        error_type="unknown_stack",
+                        error_message="Could not detect tech stack after patch apply.",
+                    )
                 emit(
                     {
-                        "message": f"llm_plan: running {len(llm_plan_steps)} evaluator-planned step(s).",
+                        "message": f"stacks: detected {len(stacks)} stack(s): "
+                        + ", ".join(_stack_label(s) for s in stacks),
                     }
                 )
-                combined_stdout = stdout
-                for step_id, step_run in llm_plan_steps:
-                    emit({"message": f"llm_plan: step {step_id!r} start."})
-                    script = f"set -e\nexport CI=1\n{step_run.strip()}"
-                    try:
-                        code, chunk = _exec_sh_in_container(
-                            job_container,
-                            script,
-                            workdir="/workspace/repo",
-                            environment=None,
-                            timeout_seconds=int(sandbox.timeout_seconds),
-                            emit=emit,
-                            scm_markers={},
-                            request_id=request_id,
-                            bug_id=bug_id,
-                            mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
-                        )
-                    except Exception as exc:
-                        combined_stdout += (
-                            f"\n=== step {step_id} ===\nexec error: {exc}\n"
-                        )
-                        return _result(
-                            success=False,
-                            exit_code=98,
-                            stdout=combined_stdout,
-                            stderr=stderr,
-                            start=start,
-                            error_type="evaluator_step_exec_failed",
-                            error_message=f"Plan step {step_id} exec failed.",
-                            failed_step_id=step_id,
-                        )
-                    combined_stdout += f"\n{'=' * 40}\n=== step: {step_id} ===\n{chunk}"
-                    if code != 0:
-                        return _result(
-                            success=False,
-                            exit_code=code,
-                            stdout=combined_stdout,
-                            stderr=stderr,
-                            start=start,
-                            error_type="test_command_failed",
-                            error_message=f"Plan step {step_id} exited {code}.",
-                            failed_step_id=step_id,
-                        )
-                return _result(
-                    success=True,
-                    exit_code=0,
-                    stdout=combined_stdout,
-                    stderr=stderr,
-                    start=start,
-                    changed_files=changed_files,
+
+            def run_tests(phase: str) -> SandboxExecutionResult:
+                """Run every command on whatever is at /workspace/repo now."""
+                if llm_plan_steps:
+                    return _run_plan_steps(
+                        job_container,
+                        llm_plan_steps,
+                        phase=phase,
+                        timeout_seconds=int(sandbox.timeout_seconds),
+                        emit=emit,
+                        request_id=request_id,
+                        bug_id=bug_id,
+                    )
+                return _run_stacks(
+                    job_container,
+                    stacks,
+                    phase=phase,
+                    repo_root=repo_root,
+                    merged_config=merged_codesense,
+                    raw_yaml=raw_codesense,
+                    test_command=test_command,
+                    emit=emit,
+                    request_id=request_id,
+                    bug_id=bug_id,
+                    repo_full_name=repo_full_name,
                 )
 
-            # ── Stack detection after patch ────────────────────────────────
-            stacks = detect_all_stacks(repo_root)
-            if not stacks:
+            command_count = len(llm_plan_steps or stacks)
+            try:
+                repo_files = _paths(
+                    _container_sh(
+                        job_container,
+                        "git ls-tree -r --name-only -z HEAD",
+                        workdir="/workspace/repo",
+                    )
+                )
+
+                emit({"message": "tests: first run, without the patch."})
+                _container_sh(
+                    job_container, f"mv repo {_PATCHED_COPY} && mv {_ORIGINAL_COPY} repo"
+                )
+                before_run = run_tests("before")
+                # A timeout kills the container. Start it again: the files are still there.
+                job_container.start()
+                before = _read_reports(job_container, "before", command_count)
+
+                emit({"message": "tests: second run, with the patch."})
+                _container_sh(
+                    job_container,
+                    f"rm -rf repo {_REPORT_DIR}/after && mv {_PATCHED_COPY} repo",
+                )
+            except Exception as exc:
                 return _result(
                     success=False,
-                    exit_code=99,
+                    exit_code=98,
                     stdout=stdout,
                     stderr=stderr,
                     start=start,
-                    error_type="unknown_stack",
-                    error_message="Could not detect tech stack after patch apply.",
+                    error_type="docker_error",
+                    error_message=f"Could not run the tests without the patch: {exc}",
                 )
 
-            emit(
-                {
-                    "message": "stacks: detected "
-                    + str(len(stacks))
-                    + " stack(s): "
-                    + ", ".join(_stack_label(s) for s in stacks),
-                }
+            after_run = run_tests("after")
+            # Keep the second run last: the coder's feedback is taken from the end of the log.
+            stdout += (
+                f"\n{'#' * 60}\n### Tests WITHOUT the patch (exit {before_run.exit_code}; "
+                f"failures here are expected)\n{'#' * 60}\n"
+                f"{before_run.stdout[-_MAX_BEFORE_LOG_CHARS:]}\n"
+                f"\n{'#' * 60}\n### Tests WITH the patch\n{'#' * 60}\n{after_run.stdout}"
             )
-
-            # Deterministic mode (codesense_det): do not infer per-stack test
-            # commands via LLM. We use explicit `codesense.yaml.testing.command`
-            # when present, otherwise stack detector defaults.
-            llm_cmds = None
-
-            # ── Per stack: log resolved command, then exec tests in job container ─
-            per_stack_results: dict[str, SandboxExecutionResult] = {}
-            for stack in stacks:
-                label = _stack_label(stack)
-                llm_tc = llm_cmds.get(label) if llm_cmds else None
-                full_cmd, cmd_source = _resolve_stack_full_command(
-                    stack,
-                    merged_codesense,
-                    raw_codesense,
-                    test_command,
-                    llm_tc,
-                )
-                emit({"message": f"commands: {label} ({cmd_source}) -> {full_cmd}"})
-                emit({"message": f"tests: starting {label}."})
-                per_stack_results[label] = _run_container_for_stack(
-                    stack,
-                    repo_root,
-                    merged_codesense,
-                    raw_codesense,
-                    test_command,
-                    llm_tc,
-                    request_id,
-                    bug_id,
-                    repo_full_name,
-                    job_container=job_container,
-                    emit_event=emit,
-                    exec_mirror_log_path=SANDBOX_CONSOLE_LOG_PATH,
-                )
-                emit(
-                    {
-                        "message": f"tests: finished {label} (success={per_stack_results[label].success}, exit_code={per_stack_results[label].exit_code})."
-                    }
+            if not after_run.success:
+                return _result(
+                    success=False,
+                    exit_code=after_run.exit_code,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start=start,
+                    error_type=after_run.error_type,
+                    error_message=after_run.error_message,
+                    failed_step_id=after_run.failed_step_id,
+                    changed_files=changed_files,
                 )
 
-            # ── Aggregate ───────────────────────────────────────────────
-            overall_success = all(r.success for r in per_stack_results.values())
-            combined_stdout = stdout
-            for label, r in per_stack_results.items():
-                combined_stdout += (
-                    f"\n{'=' * 60}\n=== {label} ===\n{'=' * 60}\n{r.stdout}"
+            after = _read_reports(job_container, "after", command_count)
+            try:
+                modified_files = _paths(
+                    _container_sh(
+                        job_container,
+                        "git diff --name-only --no-renames -z HEAD",
+                        workdir="/workspace/repo",
+                    )
                 )
-
-            failing = {lbl: r for lbl, r in per_stack_results.items() if not r.success}
-            first_fail = next(iter(failing.values()), None)
-
+            except Exception as exc:
+                logger.warning("Could not list modified files", extra={"error": str(exc)})
+                modified_files = repo_files  # trust none of the tests
+            verdict = judge(
+                before,
+                after,
+                patched_files=None if changed_files is None else [f.path for f in changed_files],
+                repo_files=repo_files,
+                modified_files=modified_files,
+            )
+            emit({"message": f"verdict: {verdict.status}. {verdict.reason or ''}".strip()})
+            failed = verdict.status == "FAIL"
             return _result(
-                success=overall_success,
-                exit_code=0 if overall_success else (first_fail.exit_code if first_fail else -1),
-                stdout=combined_stdout,
+                success=not failed,
+                exit_code=1 if failed else 0,
+                stdout=stdout,
                 stderr=stderr,
                 start=start,
-                error_type=(
-                    None
-                    if overall_success
-                    else (first_fail.error_type if first_fail else "test_command_failed")
-                ),
-                error_message=(
-                    None
-                    if overall_success
-                    else f"Failed stacks: {', '.join(failing.keys())}"
-                ),
+                error_type="tests_got_worse" if failed else None,
+                error_message=verdict.reason if failed else None,
                 changed_files=changed_files,
+                fixed_tests=verdict.fixed_tests,
+                unverified_reason=verdict.reason if verdict.status == "UNVERIFIED" else None,
             )
 
         finally:

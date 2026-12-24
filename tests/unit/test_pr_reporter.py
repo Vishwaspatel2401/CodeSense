@@ -107,8 +107,9 @@ async def test_fail_only_comments(pr):
     assert len(pr.comments) == 1
 
 
-async def test_placeholder_patch_is_never_proposed(pr):
-    await report_workflow_result(make_state(patch={"is_placeholder": True}))
+@pytest.mark.parametrize("status", ["PASS", "UNVERIFIED"])
+async def test_placeholder_patch_is_never_proposed(pr, status):
+    await report_workflow_result(make_state(status, patch={"is_placeholder": True}))
 
     assert pr.branches == {} and pr.pulls == []
     assert "placeholder" in pr.comments[0]
